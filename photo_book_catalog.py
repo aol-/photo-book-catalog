@@ -1,0 +1,3858 @@
+#!/usr/bin/env python3
+"""
+Photo Book Catalog — Photo-Centric Book Inventory & Google Photos Sync
+======================================================================
+Zero-pip-dependency Python 3 web service & Google Photos album sync engine.
+Self-hosted Python 3 HTTP server and SQLite WAL book vault.
+
+Core Pipeline:
+  1. Background Google Photos shared album poller (90s interval +
+     25s multi-photo settle window + instant manual Sync) plus direct multi-photo
+     upload and ISBN lookup intake.
+  2. Permanent local sRGB baseline JPEG archival (`data/photos/`) via ImageMagick
+     auto-orientation + raw JPEG fallback so imagery never expires.
+  3. Gemini Vision multi-book photo segmentation (separating rapid multi-book
+     sessions while keeping cover + spine + back ISBN + copyright shots together)
+     and botanical/horticultural cover & ISBN OCR analysis.
+  4. Mathematical ISBN-10/13 check-digit validation + Open Library & Google Books
+     bibliographic enrichment.
+  5. Multi-dimensional Grouping & Companion Pairing Engine tailored for closely-
+     related book libraries (Micro-Specialty, Plant Taxa, Book Role, Lineage,
+     Era/Region, plus Theory <-> Practice, Shared Taxa, Author Sibling, and
+     Curated Pin pairings).
+  6. Layered Curator Annotations preserved cleanly beneath Default Descriptions.
+  7. Native zero-dependency exports: 3-sheet styled Excel (.xlsx), illustrated
+     cover-thumbnail PDF (.pdf), UTF-8 BOM CSV (.csv), and full JSON (.json).
+  8. Immutable Point-in-Time Snapshot & Revision Vault (SQLite WAL online backup,
+     SHA-256 verification, live diff preview, downloadable zip backup, and
+     reversible 1-click rollback with automatic pre-restore safety checkpoints).
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import csv
+import datetime as dt
+import hashlib
+import html as html_mod
+import io
+import json
+import math
+import mimetypes
+import os
+import re
+import secrets
+import shutil
+import sqlite3
+import struct
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+import zipfile
+from collections import Counter, defaultdict
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from xml.sax.saxutils import escape as xml_escape
+
+
+# ---------------------------------------------------------------------------
+# Environment & Runtime Paths
+# ---------------------------------------------------------------------------
+
+def load_dotenv_file(path: Path) -> None:
+    if not path.exists():
+        return
+    try:
+        for raw_line in path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            v = v.strip().strip('"').strip("'")
+            if k and k not in os.environ:
+                os.environ[k] = v
+    except Exception as exc:
+        print(f"[ENV WARN] Failed loading {path}: {exc}", file=sys.stderr)
+
+
+BASE_DIR = Path(__file__).resolve().parent
+load_dotenv_file(BASE_DIR / ".env")
+
+PORT = int(os.environ.get("PORT", "8904"))
+BIND_HOST = os.environ.get("BIND_HOST", "127.0.0.1")
+COLLECTION_NAME = os.environ.get("COLLECTION_NAME", "my-books").strip() or "my-books"
+DATA_DIR = Path(os.environ.get("DATA_DIR", str(BASE_DIR / "data")))
+STATIC_DIR: Path | None = None
+
+GEMINI_MODELS = [
+    "models/gemini-3-flash-preview",
+    "models/gemini-3.1-flash-lite",
+    "models/gemini-flash-latest",
+]
+
+MAX_POST_BYTES = 36 * 1024 * 1024  # 36 MiB for multi-photo uploads
+DEFAULT_POLL_INTERVAL = 90
+DEFAULT_SETTLE_SECONDS = 25
+AUTO_EDIT_SNAPSHOT_THRESHOLD = 5
+MAX_AUTO_SNAPSHOTS = 60
+
+DB_LOCK = threading.RLock()
+SCAN_LOCK = threading.Lock()
+_EDIT_COUNTER_LOCK = threading.Lock()
+_EDITS_SINCE_SNAPSHOT = 0
+
+CANONICAL_SPECIALTIES = [
+    "Plant Propagation & Grafting",
+    "Soil Science & Composting",
+    "Arboriculture & Woody Plants",
+    "Herbaceous Perennials & Bulbs",
+    "Orchids, Succulents & Tropicals",
+    "Floras, Taxonomy & Plant ID",
+    "Landscape & Garden Design",
+    "Pomology, Vegetables & Edibles",
+    "Herbs, Ethnobotany & Medicinals",
+    "Ecological & Native Flora",
+    "Greenhouse & Controlled Environment",
+    "Plant Pathology, Pests & IPM",
+    "Botanical Art & Garden History",
+    "General Horticulture & Reference",
+]
+
+CANONICAL_ROLES = [
+    "Field Guide / Flora",
+    "Practical Manual",
+    "Botanical Monograph",
+    "Reference Encyclopedia",
+    "Garden Design & Aesthetics",
+    "Scientific / Academic",
+    "Historical / Botanical Art",
+]
+
+THEORY_ROLES = {
+    "Botanical Monograph",
+    "Scientific / Academic",
+    "Reference Encyclopedia",
+}
+PRACTICE_ROLES = {
+    "Practical Manual",
+    "Field Guide / Flora",
+    "Garden Design & Aesthetics",
+}
+
+VALID_PHOTO_ROLES = {
+    "cover",
+    "back_isbn",
+    "spine",
+    "copyright_page",
+    "interior_plate",
+    "detail",
+}
+
+VALID_NOTE_TYPES = {
+    "curator_note",
+    "provenance",
+    "botanical_bookmark",
+    "garden_crossref",
+    "condition_note",
+}
+
+ALLOWED_GPHOTO_HOSTS = {
+    "photos.app.goo.gl",
+    "photos.google.com",
+}
+
+
+def db_path() -> Path:
+    return DATA_DIR / "catalog.db"
+
+
+def config_path() -> Path:
+    return DATA_DIR / "config.json"
+
+
+def photos_dir() -> Path:
+    d = DATA_DIR / "photos"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def snapshots_dir() -> Path:
+    d = DATA_DIR / "snapshots"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def now_iso() -> str:
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def make_id(prefix: str) -> str:
+    return f"{prefix}_{secrets.token_hex(5)}"
+
+
+# ---------------------------------------------------------------------------
+# Database Layer (SQLite WAL)
+# ---------------------------------------------------------------------------
+
+def get_db() -> sqlite3.Connection:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_path()), timeout=15.0, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA synchronous=FULL;")
+    conn.execute("PRAGMA foreign_keys=ON;")
+    conn.execute("PRAGMA busy_timeout=15000;")
+    return conn
+
+
+def init_db() -> None:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    photos_dir()
+    snapshots_dir()
+    with DB_LOCK:
+        conn = get_db()
+        try:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS books (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    subtitle TEXT NOT NULL DEFAULT '',
+                    authors_json TEXT NOT NULL DEFAULT '[]',
+                    contributors_json TEXT NOT NULL DEFAULT '[]',
+                    isbn_13 TEXT NOT NULL DEFAULT '',
+                    isbn_10 TEXT NOT NULL DEFAULT '',
+                    publisher TEXT NOT NULL DEFAULT '',
+                    publication_year INTEGER,
+                    edition TEXT NOT NULL DEFAULT '',
+                    binding_format TEXT NOT NULL DEFAULT '',
+                    page_count INTEGER,
+                    language TEXT NOT NULL DEFAULT 'en',
+                    lc_classification TEXT NOT NULL DEFAULT '',
+                    dewey_decimal TEXT NOT NULL DEFAULT '',
+                    physical_condition TEXT NOT NULL DEFAULT '',
+                    condition_notes TEXT NOT NULL DEFAULT '',
+                    default_description TEXT NOT NULL DEFAULT '',
+                    primary_specialty TEXT NOT NULL DEFAULT 'General Horticulture & Reference',
+                    book_role TEXT NOT NULL DEFAULT 'Reference Encyclopedia',
+                    plant_taxa_json TEXT NOT NULL DEFAULT '[]',
+                    key_topics_json TEXT NOT NULL DEFAULT '[]',
+                    climate_region TEXT NOT NULL DEFAULT '',
+                    skill_depth TEXT NOT NULL DEFAULT '',
+                    custom_group TEXT NOT NULL DEFAULT '',
+                    primary_photo_id TEXT NOT NULL DEFAULT '',
+                    publisher_cover_url TEXT NOT NULL DEFAULT '',
+                    source_type TEXT NOT NULL DEFAULT 'google_photos',
+                    ai_model TEXT NOT NULL DEFAULT '',
+                    enrichment_sources TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS book_photos (
+                    id TEXT PRIMARY KEY,
+                    book_id TEXT NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+                    gphoto_media_id TEXT UNIQUE,
+                    source_url TEXT NOT NULL DEFAULT '',
+                    file_name TEXT NOT NULL,
+                    thumb_name TEXT NOT NULL,
+                    width INTEGER NOT NULL DEFAULT 0,
+                    height INTEGER NOT NULL DEFAULT 0,
+                    photo_role TEXT NOT NULL DEFAULT 'cover',
+                    sort_order INTEGER NOT NULL DEFAULT 0,
+                    captured_ts_ms INTEGER NOT NULL DEFAULT 0,
+                    sha256 TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_book_photos_book ON book_photos(book_id, sort_order);
+
+                CREATE TABLE IF NOT EXISTS book_annotations (
+                    id TEXT PRIMARY KEY,
+                    book_id TEXT NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+                    note_type TEXT NOT NULL DEFAULT 'curator_note',
+                    content TEXT NOT NULL,
+                    author_label TEXT NOT NULL DEFAULT 'Curator',
+                    is_pinned INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_book_annotations_book ON book_annotations(book_id, created_at);
+
+                CREATE TABLE IF NOT EXISTS book_pairings (
+                    id TEXT PRIMARY KEY,
+                    book_a_id TEXT NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+                    book_b_id TEXT NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+                    pairing_type TEXT NOT NULL,
+                    affinity_score REAL NOT NULL DEFAULT 0.0,
+                    reason TEXT NOT NULL,
+                    is_manual INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    UNIQUE(book_a_id, book_b_id)
+                );
+                CREATE INDEX IF NOT EXISTS idx_pairings_a ON book_pairings(book_a_id);
+                CREATE INDEX IF NOT EXISTS idx_pairings_b ON book_pairings(book_b_id);
+
+                CREATE TABLE IF NOT EXISTS seen_album_media (
+                    media_id TEXT PRIMARY KEY,
+                    first_seen_at REAL NOT NULL,
+                    processed_at TEXT NOT NULL DEFAULT '',
+                    book_id TEXT NOT NULL DEFAULT '',
+                    raw_url TEXT NOT NULL DEFAULT '',
+                    width INTEGER NOT NULL DEFAULT 0,
+                    height INTEGER NOT NULL DEFAULT 0,
+                    ts_ms INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    error_msg TEXT NOT NULL DEFAULT ''
+                );
+
+                CREATE TABLE IF NOT EXISTS activity_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts TEXT NOT NULL,
+                    level TEXT NOT NULL,
+                    msg TEXT NOT NULL
+                );
+                """
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def add_log(msg: str, level: str = "info") -> None:
+    ts = now_iso()
+    try:
+        with DB_LOCK:
+            conn = get_db()
+            try:
+                conn.execute(
+                    "INSERT INTO activity_logs (ts, level, msg) VALUES (?, ?, ?)",
+                    (ts, level, msg[:600]),
+                )
+                conn.execute(
+                    "DELETE FROM activity_logs WHERE id NOT IN "
+                    "(SELECT id FROM activity_logs ORDER BY id DESC LIMIT 120)"
+                )
+                conn.commit()
+            finally:
+                conn.close()
+    except Exception:
+        pass
+    print(f"[{ts}] [{level.upper()}] {msg}", flush=True)
+
+
+def get_album_config() -> dict[str, Any]:
+    default_cfg: dict[str, Any] = {
+        "collection_name": COLLECTION_NAME,
+        "album_url": os.environ.get("GOOGLE_PHOTOS_ALBUM_URL", "").strip(),
+        "album_title": COLLECTION_NAME,
+        "poll_interval_sec": int(os.environ.get("POLL_INTERVAL_SECONDS", str(DEFAULT_POLL_INTERVAL))),
+        "settle_sec": int(os.environ.get("SETTLE_SECONDS", str(DEFAULT_SETTLE_SECONDS))),
+        "last_poll_at": None,
+        "last_poll_status": "not_connected",
+        "album_photo_count": 0,
+        "connected": False,
+    }
+    p = config_path()
+    if p.exists():
+        try:
+            saved = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(saved, dict):
+                default_cfg.update(saved)
+        except Exception:
+            pass
+    if default_cfg.get("album_url"):
+        default_cfg["connected"] = True
+        if default_cfg.get("last_poll_status") == "not_connected":
+            default_cfg["last_poll_status"] = "connected"
+    else:
+        default_cfg["connected"] = False
+    return default_cfg
+
+
+def save_album_config(updates: dict[str, Any]) -> dict[str, Any]:
+    with DB_LOCK:
+        cfg = get_album_config()
+        cfg.update(updates)
+        cfg["connected"] = bool((cfg.get("album_url") or "").strip())
+        tmp = config_path().with_suffix(".tmp")
+        tmp.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+        tmp.replace(config_path())
+        return cfg
+
+
+# ---------------------------------------------------------------------------
+# ISBN Validation & Conversion
+# ---------------------------------------------------------------------------
+
+def clean_isbn_raw(raw: str | None) -> str:
+    if not raw:
+        return ""
+    s = re.sub(r"[^0-9Xx]", "", str(raw)).upper()
+    return s
+
+
+def validate_isbn10(isbn: str) -> bool:
+    if len(isbn) != 10 or not re.fullmatch(r"\d{9}[\dX]", isbn):
+        return False
+    total = 0
+    for i, ch in enumerate(isbn):
+        val = 10 if ch == "X" else int(ch)
+        total += (10 - i) * val
+    return total % 11 == 0
+
+
+def validate_isbn13(isbn: str) -> bool:
+    if len(isbn) != 13 or not isbn.isdigit():
+        return False
+    if not (isbn.startswith("978") or isbn.startswith("979")):
+        return False
+    total = sum((1 if i % 2 == 0 else 3) * int(ch) for i, ch in enumerate(isbn))
+    return total % 10 == 0
+
+
+def isbn10_to_13(isbn10: str) -> str:
+    if not validate_isbn10(isbn10):
+        return ""
+    core = "978" + isbn10[:9]
+    total = sum((1 if i % 2 == 0 else 3) * int(ch) for i, ch in enumerate(core))
+    check = (10 - (total % 10)) % 10
+    return f"{core}{check}"
+
+
+def isbn13_to_10(isbn13: str) -> str:
+    if not validate_isbn13(isbn13) or not isbn13.startswith("978"):
+        return ""
+    core = isbn13[3:12]
+    total = sum((10 - i) * int(ch) for i, ch in enumerate(core))
+    rem = (11 - (total % 11)) % 11
+    check = "X" if rem == 10 else str(rem)
+    return f"{core}{check}"
+
+
+def clean_and_convert_isbns(raw_13: str = "", raw_10: str = "") -> tuple[str, str]:
+    """Validates ISBN-13 / ISBN-10 candidates and cross-derives the counterpart when possible."""
+    candidates = [clean_isbn_raw(raw_13), clean_isbn_raw(raw_10)]
+    valid13 = ""
+    valid10 = ""
+    for c in candidates:
+        if not c:
+            continue
+        if len(c) == 13 and validate_isbn13(c) and not valid13:
+            valid13 = c
+        elif len(c) == 10 and validate_isbn10(c) and not valid10:
+            valid10 = c
+    if valid13 and not valid10:
+        valid10 = isbn13_to_10(valid13)
+    elif valid10 and not valid13:
+        valid13 = isbn10_to_13(valid10)
+    return valid13, valid10
+
+
+# ---------------------------------------------------------------------------
+# HTTP Helper
+# ---------------------------------------------------------------------------
+
+def http_json(
+    method: str,
+    url: str,
+    headers: dict[str, str] | None = None,
+    body: dict | bytes | None = None,
+    timeout: int = 35,
+) -> tuple[int, dict[str, str], Any]:
+    data = None
+    req_headers = dict(headers or {})
+    req_headers.setdefault("User-Agent", "PhotoBookCatalog/1.0 (+https://github.com/aol-/photo-book-catalog)")
+    if isinstance(body, dict):
+        data = json.dumps(body).encode("utf-8")
+        req_headers.setdefault("Content-Type", "application/json")
+    elif isinstance(body, (bytes, bytearray)):
+        data = bytes(body)
+
+    req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            parsed = json.loads(raw) if raw.strip() else {}
+            return resp.status, dict(resp.headers.items()), parsed
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"HTTP {e.code} {method} {url}: {raw[:500]}") from e
+
+
+# ---------------------------------------------------------------------------
+# Image Archival & Baseline sRGB JPEG Normalization
+# ---------------------------------------------------------------------------
+
+def parse_jpeg_info(data: bytes) -> tuple[int, int, int, bool]:
+    """Returns (width, height, num_components, is_baseline_sof0) from JPEG bytes."""
+    if len(data) < 4 or data[0:2] != b"\xff\xd8":
+        return 0, 0, 0, False
+    pos = 2
+    n = len(data)
+    while pos < n - 1:
+        if data[pos] != 0xFF:
+            pos += 1
+            continue
+        while pos < n and data[pos] == 0xFF:
+            pos += 1
+        if pos >= n:
+            break
+        marker = data[pos]
+        pos += 1
+        if marker in (0xD8, 0xD9, 0x01) or (0xD0 <= marker <= 0xD7):
+            continue
+        if pos + 2 > n:
+            break
+        seg_len = struct.unpack(">H", data[pos : pos + 2])[0]
+        if seg_len < 2 or pos + seg_len > n:
+            break
+        if marker in (0xC0, 0xC1, 0xC2, 0xC3):
+            if seg_len >= 8:
+                h, w, comps = struct.unpack(">HHB", data[pos + 3 : pos + 8])
+                return w, h, comps, (marker in (0xC0, 0xC1))
+        pos += seg_len
+    return 0, 0, 0, False
+
+
+def _find_magick_bin() -> str | None:
+    for name in ("magick", "convert"):
+        found = shutil.which(name)
+        if found:
+            return found
+    return None
+
+
+def normalize_to_jpeg(raw_bytes: bytes, max_dim: int = 1600, quality: int = 88) -> bytes:
+    """Normalizes any image format to baseline sRGB JPEG (auto-oriented, EXIF-stripped)."""
+    magick_bin = _find_magick_bin()
+    if magick_bin:
+        cmd = [
+            magick_bin,
+            "-",
+            "-auto-orient",
+            "-colorspace",
+            "sRGB",
+            "-strip",
+            "-resize",
+            f"{max_dim}x{max_dim}>",
+            "-interlace",
+            "none",
+            "-quality",
+            str(quality),
+            "jpeg:-",
+        ]
+        try:
+            proc = subprocess.run(
+                cmd,
+                input=raw_bytes,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=30,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.startswith(b"\xff\xd8"):
+                return proc.stdout
+        except Exception as exc:
+            add_log(f"ImageMagick normalization fallback triggered: {exc}", "warn")
+
+    if raw_bytes.startswith(b"\xff\xd8"):
+        return raw_bytes
+    raise ValueError("Unsupported image format and ImageMagick is unavailable for transcoding")
+
+
+def decode_data_url(data_url: str) -> bytes:
+    s = (data_url or "").strip()
+    if s.startswith("data:") and "," in s:
+        s = s.split(",", 1)[1]
+    return base64.b64decode(s)
+
+
+def store_photo_bytes(raw_bytes: bytes, photo_id: str | None = None) -> dict[str, Any]:
+    """Saves both full-res (<=1600px) and thumbnail (<=480px) baseline sRGB JPEGs locally."""
+    pid = photo_id or make_id("ph")
+    full_jpeg = normalize_to_jpeg(raw_bytes, max_dim=1600, quality=88)
+    thumb_jpeg = normalize_to_jpeg(full_jpeg, max_dim=480, quality=84)
+    w, h, _, _ = parse_jpeg_info(full_jpeg)
+    sha = hashlib.sha256(full_jpeg).hexdigest()
+
+    pdir = photos_dir()
+    file_name = f"{pid}.jpg"
+    thumb_name = f"{pid}_thumb.jpg"
+    (pdir / file_name).write_bytes(full_jpeg)
+    (pdir / thumb_name).write_bytes(thumb_jpeg)
+    return {
+        "id": pid,
+        "file_name": file_name,
+        "thumb_name": thumb_name,
+        "width": w,
+        "height": h,
+        "sha256": sha,
+        "full_bytes": full_jpeg,
+        "thumb_bytes": thumb_jpeg,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Google Photos Shared Album Extractor
+# ---------------------------------------------------------------------------
+
+def validate_google_photos_url(url: str) -> str:
+    clean = (url or "").strip()
+    if not clean:
+        raise ValueError("Album URL is empty")
+    parsed = urllib.parse.urlparse(clean)
+    if parsed.scheme != "https":
+        raise ValueError("Google Photos album URL must use https://")
+    host = (parsed.hostname or "").lower()
+    if host not in ALLOWED_GPHOTO_HOSTS:
+        raise ValueError(
+            "URL must be a Google Photos shared album link (https://photos.app.goo.gl/... or https://photos.google.com/share/...)"
+        )
+    if host == "photos.google.com" and not (
+        parsed.path.startswith("/share/") or parsed.path.startswith("/u/")
+    ):
+        raise ValueError("Google Photos URL must be a shared album link (/share/... or photos.app.goo.gl/...)")
+    return clean
+
+
+def parse_google_photos_html(html_text: str) -> dict[str, Any]:
+    """Parses Google Photos shared album HTML (works for both 0-photo empty albums & populated albums)."""
+    title = ""
+    og_m = re.search(
+        r'<meta\s+property=["\']og:title["\']\s+content=["\']([^"\']+)["\']',
+        html_text,
+        re.IGNORECASE,
+    )
+    if not og_m:
+        og_m = re.search(
+            r'<meta\s+content=["\']([^"\']+)["\']\s+property=["\']og:title["\']',
+            html_text,
+            re.IGNORECASE,
+        )
+    if og_m:
+        title = html_mod.unescape(og_m.group(1)).strip()
+    else:
+        t_m = re.search(r"<title>(.*?)</title>", html_text, re.IGNORECASE | re.S)
+        if t_m:
+            title = html_mod.unescape(t_m.group(1)).strip()
+    title = re.sub(r"\s*[-–—]\s*Google Photos\s*$", "", title, flags=re.IGNORECASE).strip()
+
+    is_gphotos_page = (
+        "AF_initDataCallback" in html_text
+        or "photos.google.com" in html_text
+        or "lh3.googleusercontent.com" in html_text
+    )
+
+    pattern = re.compile(
+        r'\["(AF1Qip[A-Za-z0-9_\-]{10,})",\["(https://lh3\.googleusercontent\.com/pw/[^"]+)",(\d+),(\d+)'
+    )
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    now_ms = int(time.time() * 1000)
+    for m in pattern.finditer(html_text):
+        mid, url, w_s, h_s = m.group(1), m.group(2), int(m.group(3)), int(m.group(4))
+        if mid in seen:
+            continue
+        if w_s < 200 or h_s < 200:
+            continue
+        tail = html_text[m.end() : m.end() + 260]
+        ts_m = re.search(r"\],(\d{13})", tail)
+        ts_ms = int(ts_m.group(1)) if ts_m else now_ms
+        seen.add(mid)
+        items.append(
+            {
+                "id": mid,
+                "url": url,
+                "width": w_s,
+                "height": h_s,
+                "ts_ms": ts_ms,
+            }
+        )
+    return {
+        "is_valid": is_gphotos_page,
+        "album_title": title or COLLECTION_NAME,
+        "items": items,
+    }
+
+
+def fetch_google_photos_album(album_url: str) -> dict[str, Any]:
+    clean_url = validate_google_photos_url(album_url)
+    req = urllib.request.Request(
+        clean_url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+            "Accept-Language": "en-US,en;q=0.9",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=25) as resp:
+        final_url = resp.geturl()
+        final_host = (urllib.parse.urlparse(final_url).hostname or "").lower()
+        if final_host not in ALLOWED_GPHOTO_HOSTS and not final_host.endswith(".google.com"):
+            raise ValueError(f"Unexpected redirect host: {final_host}")
+        html_text = resp.read().decode("utf-8", errors="replace")
+    parsed = parse_google_photos_html(html_text)
+    if not parsed["is_valid"]:
+        raise ValueError("Could not verify a Google Photos shared album at that URL")
+    parsed["resolved_url"] = final_url
+    return parsed
+
+
+def download_gphoto_bytes(lh3_url: str, max_dim: int = 1600) -> bytes:
+    clean = lh3_url.split("=")[0]
+    url = f"{clean}=w{max_dim}"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) Chrome/126.0.0.0 Safari/537.36",
+            "Accept": "image/jpeg,*/*;q=0.8",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=35) as resp:
+        return resp.read()
+
+
+# ---------------------------------------------------------------------------
+# Gemini Vision: Multi-Book Partitioning + Cover & ISBN Extraction
+# ---------------------------------------------------------------------------
+
+def _call_gemini_json(parts: list[dict[str, Any]], temperature: float = 0.15) -> tuple[dict[str, Any], str]:
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        raise RuntimeError("GEMINI_API_KEY is not configured in .env")
+
+    payload = {
+        "contents": [{"role": "user", "parts": parts}],
+        "generationConfig": {
+            "temperature": temperature,
+            "responseMimeType": "application/json",
+        },
+    }
+
+    last_err: Exception | None = None
+    for model in GEMINI_MODELS:
+        ep = f"https://generativelanguage.googleapis.com/v1beta/{model}:generateContent?key={api_key}"
+        try:
+            _, _, resp = http_json(
+                "POST",
+                ep,
+                headers={"Content-Type": "application/json"},
+                body=payload,
+                timeout=75,
+            )
+            text = resp["candidates"][0]["content"]["parts"][0]["text"].strip()
+            text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.S).strip()
+            parsed = json.loads(text)
+            if isinstance(parsed, dict):
+                return parsed, model
+        except Exception as exc:
+            last_err = exc
+            continue
+    raise RuntimeError(f"Gemini Vision call failed across all models: {last_err}")
+
+
+def partition_photos_into_books(
+    photo_records: list[dict[str, Any]],
+    mode: str = "auto",
+) -> list[list[dict[str, Any]]]:
+    """
+    Partitions chronologically ordered photos into distinct physical books.
+    mode='single_book' -> all photos belong to 1 book
+    mode='one_per_photo' -> each photo is a separate book
+    mode='auto' -> splits on >10m time gaps, then uses Gemini Vision on chunks up to 8
+                   so rapid multi-book photography never merges distinct titles.
+    """
+    if not photo_records:
+        return []
+    ordered = sorted(photo_records, key=lambda x: x.get("captured_ts_ms", 0))
+    if len(ordered) == 1 or mode == "single_book":
+        return [ordered]
+    if mode == "one_per_photo":
+        return [[p] for p in ordered]
+
+    # Split into coarse capture sessions separated by > 10 minutes
+    sessions: list[list[dict[str, Any]]] = [[ordered[0]]]
+    gap_ms = 10 * 60 * 1000
+    for item in ordered[1:]:
+        prev_ts = sessions[-1][-1].get("captured_ts_ms", 0)
+        cur_ts = item.get("captured_ts_ms", 0)
+        if prev_ts and cur_ts and abs(cur_ts - prev_ts) > gap_ms:
+            sessions.append([item])
+        else:
+            sessions[-1].append(item)
+
+    if not os.environ.get("GEMINI_API_KEY", "").strip():
+        return [[p] for p in ordered]
+
+    final_groups: list[list[dict[str, Any]]] = []
+    for session in sessions:
+        if len(session) == 1:
+            final_groups.append(session)
+            continue
+        # Process session in chunks of up to 8 photos
+        for start in range(0, len(session), 8):
+            chunk = session[start : start + 8]
+            if len(chunk) == 1:
+                final_groups.append(chunk)
+                continue
+            try:
+                parts: list[dict[str, Any]] = [
+                    {
+                        "text": (
+                            f"You are examining {len(chunk)} photos taken in sequence while cataloging physical books "
+                            "(indexed 0 through "
+                            f"{len(chunk) - 1}). Group consecutive or matching photos that belong to the SAME physical book "
+                            "(for example: front cover + back cover/ISBN barcode + spine + copyright page + interior botanical plate "
+                            "of one book belong together). Separate DIFFERENT books into distinct groups even if they are on the same topic.\n"
+                            "Return ONLY valid JSON in this exact schema:\n"
+                            '{"books": [{"photo_indices": [0, 1], "roles": ["cover", "back_isbn"]}, {"photo_indices": [2], "roles": ["cover"]}]}\n'
+                            "Allowed roles: cover, back_isbn, spine, copyright_page, interior_plate, detail. "
+                            f"Every index 0..{len(chunk) - 1} must appear exactly once."
+                        )
+                    }
+                ]
+                for idx, item in enumerate(chunk):
+                    img_b = item.get("thumb_bytes") or item.get("full_bytes")
+                    parts.append({"text": f"Photo {idx}:"})
+                    parts.append(
+                        {
+                            "inline_data": {
+                                "mime_type": "image/jpeg",
+                                "data": base64.b64encode(img_b).decode("ascii"),
+                            }
+                        }
+                    )
+                res, _ = _call_gemini_json(parts, temperature=0.1)
+                raw_books = res.get("books") or []
+                seen_idx: set[int] = set()
+                chunk_groups: list[list[dict[str, Any]]] = []
+                for gb in raw_books:
+                    idxs = gb.get("photo_indices") or []
+                    roles = gb.get("roles") or []
+                    grp: list[dict[str, Any]] = []
+                    for pos_i, p_idx in enumerate(idxs):
+                        if isinstance(p_idx, int) and 0 <= p_idx < len(chunk) and p_idx not in seen_idx:
+                            seen_idx.add(p_idx)
+                            rec = dict(chunk[p_idx])
+                            if pos_i < len(roles) and str(roles[pos_i]) in VALID_PHOTO_ROLES:
+                                rec["photo_role"] = str(roles[pos_i])
+                            grp.append(rec)
+                    if grp:
+                        chunk_groups.append(grp)
+                # Append any missed index safely as its own book
+                for idx in range(len(chunk)):
+                    if idx not in seen_idx:
+                        chunk_groups.append([chunk[idx]])
+                final_groups.extend(chunk_groups)
+            except Exception as exc:
+                add_log(f"Gemini batch partitioning fallback (1 photo/book): {exc}", "warn")
+                final_groups.extend([[p] for p in chunk])
+
+    return final_groups
+
+
+def analyze_book_photos_with_gemini(jpeg_bytes_list: list[bytes]) -> dict[str, Any]:
+    """Extracts cover metadata, ISBNs, physical condition, and fine-grained horticultural taxonomy."""
+    spec_list = "; ".join(CANONICAL_SPECIALTIES)
+    role_list = "; ".join(CANONICAL_ROLES)
+    prompt = f"""You are a master horticultural librarian, rare book cataloger, and OCR specialist.
+Examine these {len(jpeg_bytes_list)} photo(s) (indexed 0 to {len(jpeg_bytes_list) - 1}) of a single physical book.
+Carefully read ALL visible text on the cover, spine, back cover, copyright page, and barcodes (including EAN-13 978/979 ISBN digits).
+Never hallucinate an ISBN: if no ISBN or 978/979 barcode digits are clearly readable, return "".
+
+Because this library specializes in closely-related horticulture, botany, and gardening books, DO NOT lump everything into generic "Gardening". Assign the most accurate granular specialty from this taxonomy (or an equally specific sub-discipline if clearly outside horticulture):
+Specialties: {spec_list}
+Book Roles: {role_list}
+
+Return ONLY a valid JSON object with these exact keys:
+{{
+  "title": "Exact full title of the book",
+  "subtitle": "Subtitle if present, else empty string",
+  "authors": ["Primary Author", "Co-Author if any"],
+  "contributors": ["Illustrator / Photographer / Editor if visible"],
+  "isbn_13": "13-digit ISBN (digits only, or empty string)",
+  "isbn_10": "10-digit ISBN (digits/X only, or empty string)",
+  "publisher": "Publisher or press name (e.g. Timber Press, Royal Horticultural Society, Kew, etc.)",
+  "publication_year": 2005,
+  "edition": "Edition string if visible (e.g. '1st Edition', 'Revised 3rd Ed.') or empty string",
+  "binding_format": "One of: Hardcover, Paperback, Trade Paperback, Spiral / Field Binding, Oversized Folio, Cloth / Leather",
+  "page_count": null,
+  "language": "en",
+  "physical_condition": "One of: Fine / Like New, Very Good, Good, Fair / Reading Copy, Antiquarian / Worn",
+  "condition_notes": "Brief factual note on dust jacket, edges, binding, or inscriptions visible in the photos",
+  "default_description": "Rich, authoritative 2-4 sentence bibliographic description covering the book's scope, botanical focus, visual/reference approach, and practical or scholarly value.",
+  "primary_specialty": "Best granular sub-discipline from Specialties list above",
+  "book_role": "Best functional role from Book Roles list above",
+  "plant_taxa": ["Specific genera, families, plant groups, or crop types covered, e.g. 'Acer', 'Japanese Maples', 'Woody Ornamentals' (2-5 items)"],
+  "key_topics": ["5-8 granular subject/technique tags, e.g. 'grafting', 'hardwood cuttings', 'shade gardens', 'USDA Zone 5-8'"],
+  "climate_region": "Target region/climate/hardiness scope (e.g. 'Temperate / North America', 'USDA Zones 4-8', 'Mediterranean', 'Tropical', 'Global / General')",
+  "skill_depth": "One of: Foundational, Intermediate Practitioner, Advanced / Specialist Reference",
+  "best_cover_index": 0,
+  "photo_roles": ["cover"]
+}}
+Ensure photo_roles has length {len(jpeg_bytes_list)} using only: cover, back_isbn, spine, copyright_page, interior_plate, detail.
+Set best_cover_index to the index of the clearest front cover photo (0 if only 1 photo)."""
+
+    parts: list[dict[str, Any]] = [{"text": prompt}]
+    for idx, img_b in enumerate(jpeg_bytes_list[:8]):
+        parts.append({"text": f"Image {idx}:"})
+        parts.append(
+            {
+                "inline_data": {
+                    "mime_type": "image/jpeg",
+                    "data": base64.b64encode(img_b).decode("ascii"),
+                }
+            }
+        )
+
+    parsed, model = _call_gemini_json(parts, temperature=0.15)
+    parsed["_model"] = model
+    return parsed
+
+
+# ---------------------------------------------------------------------------
+# Bibliographic API Enrichment (Open Library + Google Books)
+# ---------------------------------------------------------------------------
+
+def _parse_year(val: Any) -> int | None:
+    if isinstance(val, int) and 1450 <= val <= 2035:
+        return val
+    m = re.search(r"\b(1[5-9]\d{2}|20[0-3]\d)\b", str(val or ""))
+    return int(m.group(1)) if m else None
+
+
+def _extract_lc_and_dewey_from_ol(ol_book: dict[str, Any]) -> tuple[str, str]:
+    cls = ol_book.get("classifications") or {}
+    lc = ""
+    dewey = ""
+    if isinstance(cls.get("lc_classifications"), list) and cls["lc_classifications"]:
+        lc = str(cls["lc_classifications"][0]).strip()
+    if isinstance(cls.get("dewey_decimal_class"), list) and cls["dewey_decimal_class"]:
+        dewey = str(cls["dewey_decimal_class"][0]).strip()
+    return lc, dewey
+
+
+def enrich_openlibrary(isbn: str = "", title: str = "", author: str = "") -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    try:
+        if isbn:
+            url = f"https://openlibrary.org/api/books?bibkeys=ISBN:{urllib.parse.quote(isbn)}&format=json&jscmd=data"
+            _, _, data = http_json("GET", url, timeout=8)
+            entry = data.get(f"ISBN:{isbn}") if isinstance(data, dict) else None
+            if isinstance(entry, dict) and entry.get("title"):
+                lc, dewey = _extract_lc_and_dewey_from_ol(entry)
+                authors = [a.get("name", "").strip() for a in (entry.get("authors") or []) if a.get("name")]
+                pubs = [p.get("name", "").strip() for p in (entry.get("publishers") or []) if p.get("name")]
+                subjs = [s.get("name", "").strip() for s in (entry.get("subjects") or [])[:10] if s.get("name")]
+                ids = entry.get("identifiers") or {}
+                i13 = (ids.get("isbn_13") or [""])[0]
+                i10 = (ids.get("isbn_10") or [""])[0]
+                cover = entry.get("cover") or {}
+                out = {
+                    "title": str(entry.get("title") or "").strip(),
+                    "subtitle": str(entry.get("subtitle") or "").strip(),
+                    "authors": authors,
+                    "publisher": pubs[0] if pubs else "",
+                    "publication_year": _parse_year(entry.get("publish_date")),
+                    "page_count": entry.get("number_of_pages") if isinstance(entry.get("number_of_pages"), int) else None,
+                    "isbn_13": str(i13),
+                    "isbn_10": str(i10),
+                    "lc_classification": lc,
+                    "dewey_decimal": dewey,
+                    "subjects": subjs,
+                    "publisher_cover_url": str(cover.get("large") or cover.get("medium") or ""),
+                    "source": "openlibrary",
+                }
+                return out
+
+        if title:
+            q_params = {"title": title, "limit": "3"}
+            if author:
+                q_params["author"] = author
+            url = f"https://openlibrary.org/search.json?{urllib.parse.urlencode(q_params)}"
+            _, _, data = http_json("GET", url, timeout=8)
+            docs = data.get("docs") or []
+            if docs:
+                doc = docs[0]
+                isbns = doc.get("isbn") or []
+                i13 = next((x for x in isbns if len(clean_isbn_raw(x)) == 13), "")
+                i10 = next((x for x in isbns if len(clean_isbn_raw(x)) == 10), "")
+                cover_i = doc.get("cover_i")
+                lc_list = doc.get("lcc") or []
+                ddc_list = doc.get("ddc") or []
+                out = {
+                    "title": str(doc.get("title") or "").strip(),
+                    "authors": [str(a).strip() for a in (doc.get("author_name") or [])[:4] if str(a).strip()],
+                    "publisher": str((doc.get("publisher") or [""])[0]).strip(),
+                    "publication_year": _parse_year(doc.get("first_publish_year")),
+                    "page_count": doc.get("number_of_pages_median") if isinstance(doc.get("number_of_pages_median"), int) else None,
+                    "isbn_13": i13,
+                    "isbn_10": i10,
+                    "lc_classification": str(lc_list[0]).strip() if lc_list else "",
+                    "dewey_decimal": str(ddc_list[0]).strip() if ddc_list else "",
+                    "subjects": [str(s).strip() for s in (doc.get("subject") or [])[:10] if str(s).strip()],
+                    "publisher_cover_url": f"https://covers.openlibrary.org/b/id/{cover_i}-L.jpg" if cover_i else "",
+                    "source": "openlibrary",
+                }
+    except Exception:
+        pass
+    return out
+
+
+def enrich_google_books(isbn: str = "", title: str = "", author: str = "") -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    try:
+        if isbn:
+            q = f"isbn:{isbn}"
+        elif title:
+            q = f'intitle:"{title}"'
+            if author:
+                q += f'+inauthor:"{author}"'
+        else:
+            return {}
+        url = f"https://www.googleapis.com/books/v1/volumes?q={urllib.parse.quote(q)}&maxResults=3"
+        _, _, data = http_json("GET", url, timeout=8)
+        items = data.get("items") or []
+        if not items:
+            return {}
+        vi = items[0].get("volumeInfo") or {}
+        i13, i10 = "", ""
+        for ident in vi.get("industryIdentifiers") or []:
+            itype = ident.get("type", "")
+            ival = str(ident.get("identifier", "")).strip()
+            if itype == "ISBN_13":
+                i13 = ival
+            elif itype == "ISBN_10":
+                i10 = ival
+        img_links = vi.get("imageLinks") or {}
+        cover_url = str(
+            img_links.get("large")
+            or img_links.get("medium")
+            or img_links.get("thumbnail")
+            or img_links.get("smallThumbnail")
+            or ""
+        ).replace("http://", "https://")
+        out = {
+            "title": str(vi.get("title") or "").strip(),
+            "subtitle": str(vi.get("subtitle") or "").strip(),
+            "authors": [str(a).strip() for a in (vi.get("authors") or []) if str(a).strip()],
+            "publisher": str(vi.get("publisher") or "").strip(),
+            "publication_year": _parse_year(vi.get("publishedDate")),
+            "page_count": vi.get("pageCount") if isinstance(vi.get("pageCount"), int) and vi.get("pageCount") > 0 else None,
+            "language": str(vi.get("language") or "en").strip(),
+            "isbn_13": i13,
+            "isbn_10": i10,
+            "description": re.sub(r"<[^>]+>", " ", str(vi.get("description") or "")).strip(),
+            "subjects": [str(c).strip() for c in (vi.get("categories") or []) if str(c).strip()],
+            "publisher_cover_url": cover_url,
+            "source": "google_books",
+        }
+    except Exception:
+        pass
+    return out
+
+
+def enrich_bibliographic_metadata(record: dict[str, Any]) -> dict[str, Any]:
+    """Merges verified Open Library & Google Books data without overwriting photo-observed accuracy."""
+    isbn13, isbn10 = clean_and_convert_isbns(record.get("isbn_13", ""), record.get("isbn_10", ""))
+    lookup_isbn = isbn13 or isbn10
+    title = str(record.get("title") or "").strip()
+    authors = record.get("authors") or []
+    first_author = authors[0] if authors else ""
+
+    sources = [s for s in str(record.get("enrichment_sources") or "").split(",") if s]
+
+    gb = enrich_google_books(isbn=lookup_isbn, title=title, author=first_author)
+    ol = enrich_openlibrary(isbn=lookup_isbn, title=title, author=first_author)
+
+    merged = dict(record)
+    for ext in (ol, gb):
+        if not ext:
+            continue
+        if ext.get("source") and ext["source"] not in sources:
+            sources.append(ext["source"])
+        ext_i13, ext_i10 = clean_and_convert_isbns(ext.get("isbn_13", ""), ext.get("isbn_10", ""))
+        if not isbn13 and ext_i13:
+            isbn13 = ext_i13
+        if not isbn10 and ext_i10:
+            isbn10 = ext_i10
+        if not merged.get("title") and ext.get("title"):
+            merged["title"] = ext["title"]
+        if not merged.get("subtitle") and ext.get("subtitle"):
+            merged["subtitle"] = ext["subtitle"]
+        if not merged.get("authors") and ext.get("authors"):
+            merged["authors"] = ext["authors"]
+        if not merged.get("publisher") and ext.get("publisher"):
+            merged["publisher"] = ext["publisher"]
+        if not merged.get("publication_year") and ext.get("publication_year"):
+            merged["publication_year"] = ext["publication_year"]
+        if not merged.get("page_count") and ext.get("page_count"):
+            merged["page_count"] = ext["page_count"]
+        if not merged.get("lc_classification") and ext.get("lc_classification"):
+            merged["lc_classification"] = ext["lc_classification"]
+        if not merged.get("dewey_decimal") and ext.get("dewey_decimal"):
+            merged["dewey_decimal"] = ext["dewey_decimal"]
+        if not merged.get("publisher_cover_url") and ext.get("publisher_cover_url"):
+            merged["publisher_cover_url"] = ext["publisher_cover_url"]
+        if (not merged.get("default_description") or len(str(merged.get("default_description"))) < 40) and ext.get("description"):
+            merged["default_description"] = str(ext["description"])[:1200]
+        if ext.get("subjects"):
+            existing_topics = list(merged.get("key_topics") or [])
+            seen_t = {t.lower() for t in existing_topics}
+            for subj in ext["subjects"][:5]:
+                s_clean = str(subj).strip()
+                if s_clean and len(s_clean) <= 45 and s_clean.lower() not in seen_t and len(existing_topics) < 10:
+                    existing_topics.append(s_clean)
+                    seen_t.add(s_clean.lower())
+            merged["key_topics"] = existing_topics
+
+    isbn13, isbn10 = clean_and_convert_isbns(isbn13, isbn10)
+    merged["isbn_13"] = isbn13
+    merged["isbn_10"] = isbn10
+    merged["enrichment_sources"] = ",".join(sources)
+    return merged
+
+
+def classify_text_with_gemini_if_available(record: dict[str, Any]) -> dict[str, Any]:
+    """Enriches an ISBN-only or text-looked-up book with fine-grained horticultural taxonomy via Gemini."""
+    if not os.environ.get("GEMINI_API_KEY", "").strip():
+        return record
+    spec_list = "; ".join(CANONICAL_SPECIALTIES)
+    role_list = "; ".join(CANONICAL_ROLES)
+    prompt = (
+        "Classify this book for a closely-related horticultural/botanical library catalog.\n"
+        f"Title: {record.get('title', '')}\n"
+        f"Subtitle: {record.get('subtitle', '')}\n"
+        f"Authors: {', '.join(record.get('authors') or [])}\n"
+        f"Publisher: {record.get('publisher', '')} ({record.get('publication_year') or ''})\n"
+        f"Description: {record.get('default_description', '')[:800]}\n"
+        f"Subjects: {', '.join(record.get('key_topics') or [])}\n\n"
+        f"Specialties: {spec_list}\nRoles: {role_list}\n"
+        "Return ONLY valid JSON with keys: primary_specialty, book_role, plant_taxa (array of 2-5 strings), "
+        "key_topics (array of 5-8 granular strings), climate_region, skill_depth, default_description (2-3 crisp sentences if current is sparse)."
+    )
+    try:
+        parsed, model = _call_gemini_json([{"text": prompt}], temperature=0.2)
+        out = dict(record)
+        if parsed.get("primary_specialty"):
+            out["primary_specialty"] = str(parsed["primary_specialty"]).strip()
+        if parsed.get("book_role"):
+            out["book_role"] = str(parsed["book_role"]).strip()
+        if isinstance(parsed.get("plant_taxa"), list) and parsed["plant_taxa"]:
+            out["plant_taxa"] = [str(x).strip() for x in parsed["plant_taxa"][:6] if str(x).strip()]
+        if isinstance(parsed.get("key_topics"), list) and parsed["key_topics"]:
+            out["key_topics"] = [str(x).strip() for x in parsed["key_topics"][:8] if str(x).strip()]
+        if parsed.get("climate_region"):
+            out["climate_region"] = str(parsed["climate_region"]).strip()
+        if parsed.get("skill_depth"):
+            out["skill_depth"] = str(parsed["skill_depth"]).strip()
+        if (not out.get("default_description") or len(out["default_description"]) < 50) and parsed.get("default_description"):
+            out["default_description"] = str(parsed["default_description"]).strip()
+        out["ai_model"] = model
+        return out
+    except Exception:
+        return record
+
+
+# ---------------------------------------------------------------------------
+# Closely-Related Book Grouping & Companion Pairing Engine
+# ---------------------------------------------------------------------------
+
+def _norm_tokens(items: list[str]) -> set[str]:
+    out: set[str] = set()
+    stop = {"the", "and", "for", "with", "from", "book", "books", "guide", "gardening", "plants", "plant", "garden", "gardens", "horticulture"}
+    for it in items:
+        s = re.sub(r"[^a-z0-9\s-]", " ", str(it or "").lower()).strip()
+        if s and s not in stop and len(s) > 2:
+            out.add(s)
+        for tok in s.split():
+            if len(tok) > 3 and tok not in stop:
+                out.add(tok)
+    return out
+
+
+def _norm_author_set(authors: list[str]) -> set[str]:
+    out: set[str] = set()
+    for a in authors:
+        s = re.sub(r"[^a-z0-9\s]", "", str(a or "").lower()).strip()
+        if len(s) >= 3:
+            out.add(s)
+    return out
+
+
+def recompute_automatic_pairings(conn: sqlite3.Connection) -> None:
+    """Recomputes weighted affinity pairings across closely-related books while keeping manual pins."""
+    rows = conn.execute("SELECT * FROM books ORDER BY created_at ASC").fetchall()
+    books = [_row_to_book_base(r) for r in rows]
+
+    # Preserve manual pairs
+    manual_pairs: set[tuple[str, str]] = set()
+    for pr in conn.execute("SELECT book_a_id, book_b_id FROM book_pairings WHERE is_manual = 1"):
+        a, b = sorted((pr["book_a_id"], pr["book_b_id"]))
+        manual_pairs.add((a, b))
+
+    conn.execute("DELETE FROM book_pairings WHERE is_manual = 0")
+    if len(books) < 2:
+        return
+
+    # Compute document frequency of topics/taxa for IDF weighting
+    doc_freq: Counter[str] = Counter()
+    book_features: dict[str, dict[str, Any]] = {}
+    for b in books:
+        taxa_toks = _norm_tokens(b["plant_taxa"])
+        topic_toks = _norm_tokens(b["key_topics"])
+        for t in taxa_toks | topic_toks:
+            doc_freq[t] += 1
+        book_features[b["id"]] = {
+            "authors": _norm_author_set(b["authors"]),
+            "taxa": taxa_toks,
+            "taxa_raw": {t.lower(): t for t in b["plant_taxa"]},
+            "topics": topic_toks,
+            "topics_raw": {t.lower(): t for t in b["key_topics"]},
+            "specialty": (b["primary_specialty"] or "").strip(),
+            "role": (b["book_role"] or "").strip(),
+            "custom_group": (b["custom_group"] or "").strip().lower(),
+            "lc_prefix": re.sub(r"\s+", "", (b["lc_classification"] or "").upper())[:5],
+            "year": b["publication_year"],
+        }
+
+    n_books = len(books)
+    candidates: list[tuple[float, str, str, str, str]] = []
+
+    for i in range(n_books):
+        ba = books[i]
+        fa = book_features[ba["id"]]
+        for j in range(i + 1, n_books):
+            bb = books[j]
+            fb = book_features[bb["id"]]
+            pair_key = tuple(sorted((ba["id"], bb["id"])))
+            if pair_key in manual_pairs:
+                continue
+
+            score = 0.0
+            reasons: list[str] = []
+            ptype = "specialty_companion"
+
+            shared_authors = fa["authors"] & fb["authors"]
+            if shared_authors:
+                score += 0.45
+                author_label = next(
+                    (a for a in ba["authors"] if re.sub(r"[^a-z0-9\s]", "", a.lower()).strip() in shared_authors),
+                    ba["authors"][0] if ba["authors"] else "Shared Author",
+                )
+                reasons.append(f"Author companion ({author_label})")
+                ptype = "author_sibling"
+
+            if fa["custom_group"] and fa["custom_group"] == fb["custom_group"]:
+                score += 0.40
+                reasons.append(f"Same shelf group ({ba['custom_group']})")
+
+            shared_taxa = fa["taxa"] & fb["taxa"]
+            if shared_taxa:
+                taxa_union = fa["taxa"] | fb["taxa"]
+                taxa_jacc = len(shared_taxa) / max(1, len(taxa_union))
+                score += 0.30 + 0.18 * taxa_jacc
+                nice_taxa = []
+                for tk in sorted(shared_taxa):
+                    nice_taxa.append(fa["taxa_raw"].get(tk) or fb["taxa_raw"].get(tk) or tk.title())
+                reasons.append(f"Shared taxa: {', '.join(nice_taxa[:3])}")
+                if ptype == "specialty_companion":
+                    ptype = "shared_taxa"
+
+            same_specialty = bool(
+                fa["specialty"]
+                and fa["specialty"] == fb["specialty"]
+                and fa["specialty"] != "General Horticulture & Reference"
+            )
+            if same_specialty:
+                score += 0.28
+                reasons.append(f"Specialty: {fa['specialty']}")
+
+            # Complementary Theory <-> Practice pairing within shared domain
+            if same_specialty or shared_taxa:
+                ra, rb = fa["role"], fb["role"]
+                is_tp = (ra in THEORY_ROLES and rb in PRACTICE_ROLES) or (
+                    rb in THEORY_ROLES and ra in PRACTICE_ROLES
+                )
+                if is_tp:
+                    score += 0.24
+                    ptype = "theory_practice"
+                    reasons.insert(0, f"Theory <-> Practice ({ra} + {rb})")
+
+            # IDF-weighted topic overlap
+            shared_topics = fa["topics"] & fb["topics"]
+            if shared_topics:
+                idf_sum = sum(math.log((n_books + 1) / (doc_freq[t] + 0.5)) + 0.5 for t in shared_topics)
+                norm_idf = min(0.35, idf_sum * 0.09)
+                score += norm_idf
+                if len(reasons) < 2:
+                    nice_topics = [
+                        fa["topics_raw"].get(t) or fb["topics_raw"].get(t) or t
+                        for t in sorted(shared_topics)[:3]
+                    ]
+                    reasons.append(f"Shared topics: {', '.join(nice_topics)}")
+
+            if fa["lc_prefix"] and len(fa["lc_prefix"]) >= 4 and fa["lc_prefix"] == fb["lc_prefix"]:
+                score += 0.15
+                reasons.append(f"Call class {fa['lc_prefix']}")
+
+            if (same_specialty or shared_taxa) and fa["year"] and fb["year"]:
+                gap = abs(int(fa["year"]) - int(fb["year"]))
+                if gap >= 25:
+                    score += 0.10
+                    if ptype == "specialty_companion":
+                        ptype = "era_dialogue"
+                    y1, y2 = sorted((int(fa["year"]), int(fb["year"])))
+                    reasons.append(f"Classic <-> Modern dialogue ({y1} & {y2})")
+
+            score = min(0.99, round(score, 3))
+            if score >= 0.32 and reasons:
+                candidates.append((score, pair_key[0], pair_key[1], ptype, " • ".join(reasons[:3])))
+
+    # Select top curated pairs (max 3 auto pairings per book to prevent clutter)
+    candidates.sort(key=lambda x: x[0], reverse=True)
+    deg: Counter[str] = Counter()
+    ts = now_iso()
+    for score, a_id, b_id, ptype, reason in candidates:
+        if deg[a_id] >= 3 or deg[b_id] >= 3:
+            continue
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO book_pairings
+                (id, book_a_id, book_b_id, pairing_type, affinity_score, reason, is_manual, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, 0, ?)
+            """,
+            (make_id("pr"), a_id, b_id, ptype, score, reason, ts),
+        )
+        deg[a_id] += 1
+        deg[b_id] += 1
+
+
+def build_groupings(books: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    """Builds 5 distinct multi-lens groupings tailored for closely-related book libraries."""
+    def pack(mapping: dict[str, list[str]], label_prefix: str = "") -> list[dict[str, Any]]:
+        out = []
+        for name, ids in mapping.items():
+            uniq = list(dict.fromkeys(ids))
+            if uniq:
+                out.append({"name": name, "count": len(uniq), "book_ids": uniq, "axis": label_prefix})
+        out.sort(key=lambda x: (-x["count"], x["name"].lower()))
+        return out
+
+    by_spec: dict[str, list[str]] = defaultdict(list)
+    by_taxa: dict[str, list[str]] = defaultdict(list)
+    by_role: dict[str, list[str]] = defaultdict(list)
+    by_lineage: dict[str, list[str]] = defaultdict(list)
+    by_era_region: dict[str, list[str]] = defaultdict(list)
+
+    for b in books:
+        bid = b["id"]
+        spec = b.get("primary_specialty") or "General Horticulture & Reference"
+        by_spec[spec].append(bid)
+
+        role = b.get("book_role") or "Reference Encyclopedia"
+        by_role[role].append(bid)
+
+        taxa = b.get("plant_taxa") or []
+        if taxa:
+            for t in taxa[:4]:
+                clean_t = str(t).strip()
+                if clean_t:
+                    by_taxa[clean_t].append(bid)
+        else:
+            by_taxa["General Flora / Unassigned"].append(bid)
+
+        if b.get("custom_group"):
+            by_lineage[f"Shelf: {b['custom_group']}"].append(bid)
+        for a in (b.get("authors") or [])[:2]:
+            if a:
+                by_lineage[f"Author: {a}"].append(bid)
+        if b.get("publisher"):
+            by_lineage[f"Press: {b['publisher']}"].append(bid)
+
+        yr = b.get("publication_year")
+        if isinstance(yr, int):
+            if yr < 1970:
+                era = "Pre-1970 Classics & Vintage"
+            elif yr < 2000:
+                era = "1970–1999 Foundational References"
+            else:
+                era = "2000–Present Modern Editions"
+        else:
+            era = "Undated Editions"
+        by_era_region[era].append(bid)
+        if b.get("climate_region"):
+            by_era_region[f"Region: {b['climate_region']}"].append(bid)
+
+    return {
+        "by_specialty": pack(by_spec, "specialty"),
+        "by_taxa": pack(by_taxa, "taxa"),
+        "by_role": pack(by_role, "role"),
+        "by_lineage": pack(by_lineage, "lineage"),
+        "by_era_region": pack(by_era_region, "era_region"),
+    }
+
+
+def build_stats(books: list[dict[str, Any]], pairings: list[dict[str, Any]]) -> dict[str, Any]:
+    total_books = len(books)
+    total_photos = sum(len(b.get("photos") or []) for b in books)
+    total_annotations = sum(len(b.get("annotations") or []) for b in books)
+    annotated_books = sum(1 for b in books if (b.get("annotations") or []))
+    isbn_verified = sum(1 for b in books if b.get("isbn_13") or b.get("isbn_10"))
+    multi_photo_books = sum(1 for b in books if len(b.get("photos") or []) >= 2)
+    paired_book_ids: set[str] = set()
+    for p in pairings:
+        paired_book_ids.add(p["book_a_id"])
+        paired_book_ids.add(p["book_b_id"])
+
+    spec_counts = Counter(b.get("primary_specialty") or "General Horticulture & Reference" for b in books)
+    role_counts = Counter(b.get("book_role") or "Reference Encyclopedia" for b in books)
+    fmt_counts = Counter(b.get("binding_format") or "Unspecified" for b in books)
+    cond_counts = Counter(b.get("physical_condition") or "Unspecified" for b in books)
+    pub_counts = Counter(b.get("publisher") for b in books if b.get("publisher"))
+    author_counts = Counter(a for b in books for a in (b.get("authors") or []) if a)
+    decade_counts: Counter[str] = Counter()
+    years: list[int] = []
+    for b in books:
+        yr = b.get("publication_year")
+        if isinstance(yr, int) and 1450 <= yr <= 2035:
+            years.append(yr)
+            dec = (yr // 10) * 10
+            decade_counts[f"{dec}s"] += 1
+
+    return {
+        "total_books": total_books,
+        "total_photos": total_photos,
+        "total_annotations": total_annotations,
+        "annotated_books": annotated_books,
+        "isbn_verified_books": isbn_verified,
+        "multi_photo_books": multi_photo_books,
+        "paired_books": len(paired_book_ids),
+        "total_pairings": len(pairings),
+        "specialty_count": len(spec_counts),
+        "earliest_year": min(years) if years else None,
+        "latest_year": max(years) if years else None,
+        "by_specialty": [{"label": k, "count": v} for k, v in spec_counts.most_common()],
+        "by_role": [{"label": k, "count": v} for k, v in role_counts.most_common()],
+        "by_format": [{"label": k, "count": v} for k, v in fmt_counts.most_common()],
+        "by_condition": [{"label": k, "count": v} for k, v in cond_counts.most_common()],
+        "by_decade": sorted([{"label": k, "count": v} for k, v in decade_counts.items()], key=lambda x: x["label"]),
+        "top_publishers": [{"label": k, "count": v} for k, v in pub_counts.most_common(8)],
+        "top_authors": [{"label": k, "count": v} for k, v in author_counts.most_common(8)],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Catalog Queries & Serialization
+# ---------------------------------------------------------------------------
+
+def _safe_json_list(raw: str | None) -> list[str]:
+    if not raw:
+        return []
+    try:
+        v = json.loads(raw)
+        if isinstance(v, list):
+            return [str(x).strip() for x in v if str(x).strip()]
+    except Exception:
+        pass
+    return []
+
+
+def _row_to_book_base(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "title": row["title"],
+        "subtitle": row["subtitle"],
+        "authors": _safe_json_list(row["authors_json"]),
+        "contributors": _safe_json_list(row["contributors_json"]),
+        "isbn_13": row["isbn_13"],
+        "isbn_10": row["isbn_10"],
+        "publisher": row["publisher"],
+        "publication_year": row["publication_year"],
+        "edition": row["edition"],
+        "binding_format": row["binding_format"],
+        "page_count": row["page_count"],
+        "language": row["language"],
+        "lc_classification": row["lc_classification"],
+        "dewey_decimal": row["dewey_decimal"],
+        "physical_condition": row["physical_condition"],
+        "condition_notes": row["condition_notes"],
+        "default_description": row["default_description"],
+        "primary_specialty": row["primary_specialty"],
+        "book_role": row["book_role"],
+        "plant_taxa": _safe_json_list(row["plant_taxa_json"]),
+        "key_topics": _safe_json_list(row["key_topics_json"]),
+        "climate_region": row["climate_region"],
+        "skill_depth": row["skill_depth"],
+        "custom_group": row["custom_group"],
+        "primary_photo_id": row["primary_photo_id"],
+        "publisher_cover_url": row["publisher_cover_url"],
+        "source_type": row["source_type"],
+        "ai_model": row["ai_model"],
+        "enrichment_sources": row["enrichment_sources"],
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+    }
+
+
+def get_full_catalog(conn: sqlite3.Connection | None = None) -> dict[str, Any]:
+    close_after = conn is None
+    if conn is None:
+        conn = get_db()
+    try:
+        book_rows = conn.execute("SELECT * FROM books ORDER BY created_at DESC").fetchall()
+        photo_rows = conn.execute("SELECT * FROM book_photos ORDER BY sort_order ASC, created_at ASC").fetchall()
+        ann_rows = conn.execute("SELECT * FROM book_annotations ORDER BY is_pinned DESC, created_at DESC").fetchall()
+        pair_rows = conn.execute("SELECT * FROM book_pairings ORDER BY is_manual DESC, affinity_score DESC").fetchall()
+
+        photos_by_book: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for pr in photo_rows:
+            photos_by_book[pr["book_id"]].append(
+                {
+                    "id": pr["id"],
+                    "book_id": pr["book_id"],
+                    "gphoto_media_id": pr["gphoto_media_id"],
+                    "file_name": pr["file_name"],
+                    "thumb_name": pr["thumb_name"],
+                    "url": f"/api/photos/{pr['id']}",
+                    "thumb_url": f"/api/photos/{pr['id']}?thumb=1",
+                    "width": pr["width"],
+                    "height": pr["height"],
+                    "photo_role": pr["photo_role"],
+                    "sort_order": pr["sort_order"],
+                    "captured_ts_ms": pr["captured_ts_ms"],
+                    "sha256": pr["sha256"],
+                    "created_at": pr["created_at"],
+                }
+            )
+
+        anns_by_book: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for ar in ann_rows:
+            anns_by_book[ar["book_id"]].append(
+                {
+                    "id": ar["id"],
+                    "book_id": ar["book_id"],
+                    "note_type": ar["note_type"],
+                    "content": ar["content"],
+                    "author_label": ar["author_label"],
+                    "is_pinned": bool(ar["is_pinned"]),
+                    "created_at": ar["created_at"],
+                    "updated_at": ar["updated_at"],
+                }
+            )
+
+        books: list[dict[str, Any]] = []
+        book_map: dict[str, dict[str, Any]] = {}
+        for br in book_rows:
+            b = _row_to_book_base(br)
+            b["photos"] = photos_by_book.get(b["id"], [])
+            if not b["primary_photo_id"] and b["photos"]:
+                b["primary_photo_id"] = b["photos"][0]["id"]
+            b["annotations"] = anns_by_book.get(b["id"], [])
+            b["pairings"] = []
+            books.append(b)
+            book_map[b["id"]] = b
+
+        pairings: list[dict[str, Any]] = []
+        for pr in pair_rows:
+            a_id, b_id = pr["book_a_id"], pr["book_b_id"]
+            if a_id not in book_map or b_id not in book_map:
+                continue
+            p_obj = {
+                "id": pr["id"],
+                "book_a_id": a_id,
+                "book_b_id": b_id,
+                "book_a_title": book_map[a_id]["title"],
+                "book_b_title": book_map[b_id]["title"],
+                "pairing_type": pr["pairing_type"],
+                "affinity_score": pr["affinity_score"],
+                "reason": pr["reason"],
+                "is_manual": bool(pr["is_manual"]),
+                "created_at": pr["created_at"],
+            }
+            pairings.append(p_obj)
+            book_map[a_id]["pairings"].append(
+                {
+                    "id": pr["id"],
+                    "partner_id": b_id,
+                    "partner_title": book_map[b_id]["title"],
+                    "pairing_type": pr["pairing_type"],
+                    "affinity_score": pr["affinity_score"],
+                    "reason": pr["reason"],
+                    "is_manual": bool(pr["is_manual"]),
+                }
+            )
+            book_map[b_id]["pairings"].append(
+                {
+                    "id": pr["id"],
+                    "partner_id": a_id,
+                    "partner_title": book_map[a_id]["title"],
+                    "pairing_type": pr["pairing_type"],
+                    "affinity_score": pr["affinity_score"],
+                    "reason": pr["reason"],
+                    "is_manual": bool(pr["is_manual"]),
+                }
+            )
+
+        groupings = build_groupings(books)
+        stats = build_stats(books, pairings)
+        return {
+            "books": books,
+            "pairings": pairings,
+            "groupings": groupings,
+            "stats": stats,
+        }
+    finally:
+        if close_after:
+            conn.close()
+
+
+def filter_catalog(catalog: dict[str, Any], qs: dict[str, list[str]]) -> dict[str, Any]:
+    q = (qs.get("q", [""])[0] or "").strip().lower()
+    specialty = (qs.get("specialty", [""])[0] or "").strip()
+    role = (qs.get("role", [""])[0] or "").strip()
+    annotated = (qs.get("annotated", [""])[0] or "").strip().lower() in ("1", "true", "yes")
+    if not (q or specialty or role or annotated):
+        return catalog
+
+    filtered_books: list[dict[str, Any]] = []
+    for b in catalog["books"]:
+        if specialty and b.get("primary_specialty") != specialty:
+            continue
+        if role and b.get("book_role") != role:
+            continue
+        if annotated and not b.get("annotations"):
+            continue
+        if q:
+            hay = " ".join(
+                [
+                    b.get("title", ""),
+                    b.get("subtitle", ""),
+                    " ".join(b.get("authors") or []),
+                    b.get("isbn_13", ""),
+                    b.get("isbn_10", ""),
+                    b.get("publisher", ""),
+                    b.get("primary_specialty", ""),
+                    b.get("book_role", ""),
+                    " ".join(b.get("plant_taxa") or []),
+                    " ".join(b.get("key_topics") or []),
+                    b.get("custom_group", ""),
+                    b.get("default_description", ""),
+                    " ".join(a.get("content", "") for a in (b.get("annotations") or [])),
+                ]
+            ).lower()
+            if q not in hay:
+                continue
+        filtered_books.append(b)
+
+    keep_ids = {b["id"] for b in filtered_books}
+    filtered_pairings = [
+        p for p in catalog["pairings"] if p["book_a_id"] in keep_ids and p["book_b_id"] in keep_ids
+    ]
+    return {
+        "books": filtered_books,
+        "pairings": filtered_pairings,
+        "groupings": build_groupings(filtered_books),
+        "stats": build_stats(filtered_books, filtered_pairings),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Immutable Point-in-Time Snapshot & Revision Vault
+# ---------------------------------------------------------------------------
+
+class SnapshotManager:
+    @staticmethod
+    def _file_sha256(path: Path) -> str:
+        h = hashlib.sha256()
+        with path.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                h.update(chunk)
+        return h.hexdigest()
+
+    @classmethod
+    def create_snapshot(cls, trigger: str = "manual", label: str = "") -> dict[str, Any]:
+        ts_slug = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d_%H%M%S")
+        snap_id = f"snap_{ts_slug}_{secrets.token_hex(3)}"
+        sdir = snapshots_dir() / snap_id
+        sdir.mkdir(parents=True, exist_ok=True)
+        snap_db = sdir / "catalog.sqlite"
+        snap_json = sdir / "catalog_export.json"
+        manifest_file = sdir / "manifest.json"
+
+        with DB_LOCK:
+            src = get_db()
+            dst = sqlite3.connect(str(snap_db), timeout=15.0)
+            try:
+                src.backup(dst)
+                dst.commit()
+                chk = dst.execute("PRAGMA integrity_check;").fetchone()
+                if not chk or str(chk[0]).lower() != "ok":
+                    raise RuntimeError(f"Snapshot integrity check failed: {chk}")
+                catalog = get_full_catalog(src)
+            finally:
+                dst.close()
+                src.close()
+
+        sha = cls._file_sha256(snap_db)
+        size_bytes = snap_db.stat().st_size
+        snap_json.write_text(json.dumps(catalog, indent=2), encoding="utf-8")
+
+        photo_manifest: dict[str, str] = {}
+        for b in catalog["books"]:
+            for ph in b.get("photos") or []:
+                photo_manifest[ph["id"]] = ph.get("sha256", "")
+
+        manifest = {
+            "id": snap_id,
+            "created_at": now_iso(),
+            "trigger": trigger,
+            "label": (label or "").strip() or f"{trigger.replace('_', ' ').title()} Snapshot",
+            "sha256": sha,
+            "size_bytes": size_bytes,
+            "integrity": "verified",
+            "book_count": len(catalog["books"]),
+            "photo_count": sum(len(b.get("photos") or []) for b in catalog["books"]),
+            "annotation_count": sum(len(b.get("annotations") or []) for b in catalog["books"]),
+            "pairing_count": len(catalog["pairings"]),
+            "photo_manifest": photo_manifest,
+        }
+        manifest_file.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+        cls.prune_old_auto_snapshots()
+        add_log(
+            f"Snapshot {snap_id} created ({trigger}: {manifest['book_count']} books, {manifest['annotation_count']} annotations)",
+            "info",
+        )
+        return manifest
+
+    @classmethod
+    def ensure_baseline(cls) -> None:
+        if not cls.list_snapshots():
+            cls.create_snapshot(trigger="baseline", label="Initial Empty Vault Baseline")
+
+    @classmethod
+    def list_snapshots(cls) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        sroot = snapshots_dir()
+        if not sroot.exists():
+            return out
+        for child in sorted(sroot.iterdir(), reverse=True):
+            if not child.is_dir():
+                continue
+            mf = child / "manifest.json"
+            dbf = child / "catalog.sqlite"
+            if not mf.exists() or not dbf.exists():
+                continue
+            try:
+                meta = json.loads(mf.read_text(encoding="utf-8"))
+                meta["exists"] = True
+                meta.pop("photo_manifest", None)
+                out.append(meta)
+            except Exception:
+                continue
+        out.sort(key=lambda x: x.get("created_at", ""), reverse=True)
+        return out
+
+    @classmethod
+    def prune_old_auto_snapshots(cls) -> None:
+        snaps = cls.list_snapshots()
+        auto_snaps = [s for s in snaps if s.get("trigger") not in ("manual", "baseline")]
+        if len(auto_snaps) <= MAX_AUTO_SNAPSHOTS:
+            return
+        for old in auto_snaps[MAX_AUTO_SNAPSHOTS:]:
+            sid = old.get("id", "")
+            if sid and re.fullmatch(r"snap_[0-9a-zA-Z_]+", sid):
+                shutil.rmtree(snapshots_dir() / sid, ignore_errors=True)
+
+    @classmethod
+    def _resolve_snapshot_dir(cls, snap_id: str) -> Path:
+        if not re.fullmatch(r"snap_[0-9a-zA-Z_]+", snap_id or ""):
+            raise ValueError("Invalid snapshot ID")
+        sdir = snapshots_dir() / snap_id
+        if not (sdir / "catalog.sqlite").exists() or not (sdir / "manifest.json").exists():
+            raise FileNotFoundError(f"Snapshot {snap_id} not found")
+        return sdir
+
+    @classmethod
+    def verify_snapshot(cls, snap_id: str) -> tuple[Path, dict[str, Any]]:
+        sdir = cls._resolve_snapshot_dir(snap_id)
+        manifest = json.loads((sdir / "manifest.json").read_text(encoding="utf-8"))
+        dbf = sdir / "catalog.sqlite"
+        actual_sha = cls._file_sha256(dbf)
+        if manifest.get("sha256") and actual_sha != manifest["sha256"]:
+            raise RuntimeError("Snapshot SHA-256 checksum mismatch! File may be corrupted.")
+        conn = sqlite3.connect(f"file:{dbf}?mode=ro", uri=True, timeout=10.0)
+        try:
+            chk = conn.execute("PRAGMA integrity_check;").fetchone()
+            if not chk or str(chk[0]).lower() != "ok":
+                raise RuntimeError(f"Snapshot SQLite integrity check failed: {chk}")
+        finally:
+            conn.close()
+        return sdir, manifest
+
+    @classmethod
+    def diff_snapshot(cls, snap_id: str) -> dict[str, Any]:
+        sdir, manifest = cls.verify_snapshot(snap_id)
+        dbf = sdir / "catalog.sqlite"
+        snap_conn = sqlite3.connect(f"file:{dbf}?mode=ro", uri=True, timeout=10.0)
+        snap_conn.row_factory = sqlite3.Row
+        try:
+            snap_cat = get_full_catalog(snap_conn)
+        finally:
+            snap_conn.close()
+
+        with DB_LOCK:
+            live_cat = get_full_catalog()
+
+        snap_books = {b["id"]: b for b in snap_cat["books"]}
+        live_books = {b["id"]: b for b in live_cat["books"]}
+
+        # What restoring THIS snapshot would change relative to live DB:
+        would_restore_deleted = [
+            {"id": bid, "title": b["title"], "authors": b["authors"]}
+            for bid, b in snap_books.items()
+            if bid not in live_books
+        ]
+        would_remove_newer = [
+            {"id": bid, "title": b["title"], "authors": b["authors"]}
+            for bid, b in live_books.items()
+            if bid not in snap_books
+        ]
+        modified_books = []
+        for bid in set(snap_books.keys()) & set(live_books.keys()):
+            sb, lb = snap_books[bid], live_books[bid]
+            changed_fields = []
+            for fld in ("title", "subtitle", "isbn_13", "primary_specialty", "book_role", "default_description", "custom_group"):
+                if sb.get(fld) != lb.get(fld):
+                    changed_fields.append(fld)
+            if len(sb.get("annotations") or []) != len(lb.get("annotations") or []):
+                changed_fields.append("annotations")
+            if len(sb.get("photos") or []) != len(lb.get("photos") or []):
+                changed_fields.append("photos")
+            if changed_fields:
+                modified_books.append({"id": bid, "title": lb["title"], "changed_fields": changed_fields})
+
+        snap_ann_total = sum(len(b.get("annotations") or []) for b in snap_cat["books"])
+        live_ann_total = sum(len(b.get("annotations") or []) for b in live_cat["books"])
+
+        return {
+            "snapshot_id": snap_id,
+            "manifest": {k: v for k, v in manifest.items() if k != "photo_manifest"},
+            "live_book_count": len(live_books),
+            "snapshot_book_count": len(snap_books),
+            "would_restore_books": would_restore_deleted,
+            "would_remove_books": would_remove_newer,
+            "modified_books": modified_books,
+            "annotation_delta": snap_ann_total - live_ann_total,
+        }
+
+    @classmethod
+    def build_snapshot_zip(cls, snap_id: str) -> bytes:
+        sdir, _ = cls.verify_snapshot(snap_id)
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for fname in ("catalog.sqlite", "manifest.json", "catalog_export.json"):
+                fp = sdir / fname
+                if fp.exists():
+                    zf.write(fp, arcname=f"{snap_id}/{fname}")
+        return buf.getvalue()
+
+    @classmethod
+    def restore_snapshot(cls, snap_id: str) -> dict[str, Any]:
+        sdir, manifest = cls.verify_snapshot(snap_id)
+        # Always save a pre-restore safety snapshot first so rollback is 100% reversible
+        safety = cls.create_snapshot(
+            trigger="pre_restore_safety",
+            label=f"Auto-Safety before restoring {snap_id}",
+        )
+        dbf = sdir / "catalog.sqlite"
+        with DB_LOCK:
+            src = sqlite3.connect(f"file:{dbf}?mode=ro", uri=True, timeout=15.0)
+            dst = get_db()
+            try:
+                src.backup(dst)
+                dst.commit()
+                chk = dst.execute("PRAGMA integrity_check;").fetchone()
+                if not chk or str(chk[0]).lower() != "ok":
+                    raise RuntimeError(f"Post-restore integrity check failed: {chk}")
+            finally:
+                src.close()
+                dst.close()
+
+        add_log(
+            f"Restored revision {snap_id} ({manifest.get('book_count', 0)} books); pre-restore safety saved as {safety['id']}",
+            "success",
+        )
+        return {"restored_id": snap_id, "safety_snapshot_id": safety["id"]}
+
+
+def note_edit_for_milestone_snapshot(reason: str = "Catalog edits checkpoint") -> None:
+    global _EDITS_SINCE_SNAPSHOT
+    should_snap = False
+    with _EDIT_COUNTER_LOCK:
+        _EDITS_SINCE_SNAPSHOT += 1
+        if _EDITS_SINCE_SNAPSHOT >= AUTO_EDIT_SNAPSHOT_THRESHOLD:
+            _EDITS_SINCE_SNAPSHOT = 0
+            should_snap = True
+    if should_snap:
+        try:
+            SnapshotManager.create_snapshot(trigger="auto_edit", label=reason)
+        except Exception as exc:
+            add_log(f"Auto-edit snapshot failed: {exc}", "warn")
+
+
+# ---------------------------------------------------------------------------
+# Book Creation, Rescan, Merge, Split, and Album Sync Pipeline
+# ---------------------------------------------------------------------------
+
+def _normalize_specialty(raw: str) -> str:
+    s = (raw or "").strip()
+    if not s:
+        return "General Horticulture & Reference"
+    low = s.lower()
+    for canon in CANONICAL_SPECIALTIES:
+        if canon.lower() == low:
+            return canon
+    # Partial keyword mapping for close matches
+    kw_map = [
+        (("propagat", "graft", "seed", "cutting"), "Plant Propagation & Grafting"),
+        (("soil", "compost", "mycorrhiz", "fertiliz", "humus"), "Soil Science & Composting"),
+        (("tree", "shrub", "arbor", "prun", "woody", "conifer", "maple", "oak"), "Arboriculture & Woody Plants"),
+        (("perennial", "bulb", "grass", "border", "annual", "dahlia", "iris"), "Herbaceous Perennials & Bulbs"),
+        (("orchid", "succulent", "cact", "tropical", "houseplant", "epiphyte", "fern", "bonsai"), "Orchids, Succulents & Tropicals"),
+        (("flora", "taxonom", "identif", "field guide", "key to", "botany"), "Floras, Taxonomy & Plant ID"),
+        (("design", "landscape", "japanese", "architect", "aesthetic", "courtyard"), "Landscape & Garden Design"),
+        (("vegetab", "fruit", "orchard", "pomolog", "edible", "berry", "kitchen garden"), "Pomology, Vegetables & Edibles"),
+        (("herb", "ethnobot", "medicinal", "culinary", "spice", "dye"), "Herbs, Ethnobotany & Medicinals"),
+        (("native", "ecolog", "pollinat", "prairie", "meadow", "rewild", "wildflower"), "Ecological & Native Flora"),
+        (("greenhouse", "hydropon", "conservatory", "indoor", "terrarium"), "Greenhouse & Controlled Environment"),
+        (("pest", "disease", "patholog", "ipm", "weed", "insect", "fung"), "Plant Pathology, Pests & IPM"),
+        (("illustration", "botanical art", "history", "herbarium", "vintage"), "Botanical Art & Garden History"),
+    ]
+    for kws, canon in kw_map:
+        if any(k in low for k in kws):
+            return canon
+    return s[:64]
+
+
+def _normalize_role(raw: str) -> str:
+    s = (raw or "").strip()
+    if not s:
+        return "Reference Encyclopedia"
+    low = s.lower()
+    for canon in CANONICAL_ROLES:
+        if canon.lower() == low:
+            return canon
+    if any(k in low for k in ("field", "flora", "ident")):
+        return "Field Guide / Flora"
+    if any(k in low for k in ("manual", "how", "practical", "cultiv", "handbook")):
+        return "Practical Manual"
+    if "monograph" in low:
+        return "Botanical Monograph"
+    if any(k in low for k in ("encyclop", "dictionary", "compend", "reference")):
+        return "Reference Encyclopedia"
+    if any(k in low for k in ("design", "landscape", "aesthetic")):
+        return "Garden Design & Aesthetics"
+    if any(k in low for k in ("scientif", "academ", "textbook", "physiol")):
+        return "Scientific / Academic"
+    if any(k in low for k in ("histor", "art", "illustrat")):
+        return "Historical / Botanical Art"
+    return s[:48]
+
+
+def create_book_from_stored_photos(
+    stored_photos: list[dict[str, Any]],
+    source_type: str = "google_photos",
+    custom_group: str = "",
+) -> dict[str, Any]:
+    """Runs Gemini Vision + ISBN bibliographic enrichment and inserts a new book + photos into SQLite."""
+    jpeg_list = [p["full_bytes"] for p in stored_photos[:8]]
+    ai: dict[str, Any] = {}
+    sources: list[str] = []
+    try:
+        ai = analyze_book_photos_with_gemini(jpeg_list)
+        sources.append("gemini_vision")
+    except Exception as exc:
+        add_log(f"Gemini Vision analysis failed (storing raw photo record): {exc}", "warn")
+        ai = {
+            "title": f"Uncataloged Volume ({dt.datetime.now().strftime('%Y-%m-%d %H:%M')})",
+            "default_description": "Photo archived. Run Re-Scan with AI or edit details manually to complete cataloging.",
+        }
+
+    isbn13, isbn10 = clean_and_convert_isbns(ai.get("isbn_13", ""), ai.get("isbn_10", ""))
+    record = {
+        "title": str(ai.get("title") or "Untitled Volume").strip(),
+        "subtitle": str(ai.get("subtitle") or "").strip(),
+        "authors": [str(a).strip() for a in (ai.get("authors") or []) if str(a).strip()][:8],
+        "contributors": [str(c).strip() for c in (ai.get("contributors") or []) if str(c).strip()][:8],
+        "isbn_13": isbn13,
+        "isbn_10": isbn10,
+        "publisher": str(ai.get("publisher") or "").strip(),
+        "publication_year": _parse_year(ai.get("publication_year")),
+        "edition": str(ai.get("edition") or "").strip(),
+        "binding_format": str(ai.get("binding_format") or "").strip(),
+        "page_count": ai.get("page_count") if isinstance(ai.get("page_count"), int) and ai.get("page_count") > 0 else None,
+        "language": str(ai.get("language") or "en").strip()[:12],
+        "lc_classification": "",
+        "dewey_decimal": "",
+        "physical_condition": str(ai.get("physical_condition") or "").strip(),
+        "condition_notes": str(ai.get("condition_notes") or "").strip(),
+        "default_description": str(ai.get("default_description") or "").strip(),
+        "primary_specialty": _normalize_specialty(str(ai.get("primary_specialty") or "")),
+        "book_role": _normalize_role(str(ai.get("book_role") or "")),
+        "plant_taxa": [str(x).strip() for x in (ai.get("plant_taxa") or []) if str(x).strip()][:8],
+        "key_topics": [str(x).strip() for x in (ai.get("key_topics") or []) if str(x).strip()][:10],
+        "climate_region": str(ai.get("climate_region") or "").strip(),
+        "skill_depth": str(ai.get("skill_depth") or "").strip(),
+        "custom_group": (custom_group or "").strip(),
+        "publisher_cover_url": "",
+        "ai_model": str(ai.get("_model") or ""),
+        "enrichment_sources": ",".join(sources),
+    }
+
+    # Authoritative enrichment via Open Library + Google Books
+    record = enrich_bibliographic_metadata(record)
+
+    photo_roles = ai.get("photo_roles") if isinstance(ai.get("photo_roles"), list) else []
+    best_idx = ai.get("best_cover_index", 0)
+    if not isinstance(best_idx, int) or not (0 <= best_idx < len(stored_photos)):
+        best_idx = 0
+    primary_photo_id = stored_photos[best_idx]["id"]
+
+    book_id = make_id("bk")
+    ts = now_iso()
+
+    with DB_LOCK:
+        conn = get_db()
+        try:
+            conn.execute(
+                """
+                INSERT INTO books (
+                    id, title, subtitle, authors_json, contributors_json, isbn_13, isbn_10,
+                    publisher, publication_year, edition, binding_format, page_count, language,
+                    lc_classification, dewey_decimal, physical_condition, condition_notes,
+                    default_description, primary_specialty, book_role, plant_taxa_json,
+                    key_topics_json, climate_region, skill_depth, custom_group,
+                    primary_photo_id, publisher_cover_url, source_type, ai_model,
+                    enrichment_sources, created_at, updated_at
+                ) VALUES (
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                )
+                """,
+                (
+                    book_id,
+                    record["title"],
+                    record["subtitle"],
+                    json.dumps(record["authors"]),
+                    json.dumps(record["contributors"]),
+                    record["isbn_13"],
+                    record["isbn_10"],
+                    record["publisher"],
+                    record["publication_year"],
+                    record["edition"],
+                    record["binding_format"],
+                    record["page_count"],
+                    record["language"],
+                    record["lc_classification"],
+                    record["dewey_decimal"],
+                    record["physical_condition"],
+                    record["condition_notes"],
+                    record["default_description"],
+                    record["primary_specialty"],
+                    record["book_role"],
+                    json.dumps(record["plant_taxa"]),
+                    json.dumps(record["key_topics"]),
+                    record["climate_region"],
+                    record["skill_depth"],
+                    record["custom_group"],
+                    primary_photo_id,
+                    record["publisher_cover_url"],
+                    source_type,
+                    record["ai_model"],
+                    record["enrichment_sources"],
+                    ts,
+                    ts,
+                ),
+            )
+            for idx, ph in enumerate(stored_photos):
+                role = ph.get("photo_role") or (
+                    str(photo_roles[idx]) if idx < len(photo_roles) and str(photo_roles[idx]) in VALID_PHOTO_ROLES else "cover"
+                )
+                conn.execute(
+                    """
+                    INSERT INTO book_photos (
+                        id, book_id, gphoto_media_id, source_url, file_name, thumb_name,
+                        width, height, photo_role, sort_order, captured_ts_ms, sha256, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        ph["id"],
+                        book_id,
+                        ph.get("gphoto_media_id"),
+                        ph.get("source_url", ""),
+                        ph["file_name"],
+                        ph["thumb_name"],
+                        ph.get("width", 0),
+                        ph.get("height", 0),
+                        role,
+                        idx,
+                        int(ph.get("captured_ts_ms", 0) or 0),
+                        ph.get("sha256", ""),
+                        ts,
+                    ),
+                )
+            recompute_automatic_pairings(conn)
+            conn.commit()
+        finally:
+            conn.close()
+
+    add_log(
+        f"Cataloged '{record['title']}' [{record['primary_specialty']}] ({len(stored_photos)} photo(s), ISBN={record['isbn_13'] or 'n/a'})",
+        "success",
+    )
+    return {"book_id": book_id, "title": record["title"], "primary_specialty": record["primary_specialty"]}
+
+
+def create_book_by_isbn_or_query(isbn_or_query: str, custom_group: str = "") -> dict[str, Any]:
+    raw = (isbn_or_query or "").strip()
+    if not raw:
+        raise ValueError("Provide an ISBN-10, ISBN-13, or Title")
+    i13, i10 = clean_and_convert_isbns(raw, raw)
+    seed: dict[str, Any] = {
+        "title": "" if (i13 or i10) else raw,
+        "subtitle": "",
+        "authors": [],
+        "contributors": [],
+        "isbn_13": i13,
+        "isbn_10": i10,
+        "publisher": "",
+        "publication_year": None,
+        "edition": "",
+        "binding_format": "",
+        "page_count": None,
+        "language": "en",
+        "lc_classification": "",
+        "dewey_decimal": "",
+        "physical_condition": "",
+        "condition_notes": "",
+        "default_description": "",
+        "primary_specialty": "General Horticulture & Reference",
+        "book_role": "Reference Encyclopedia",
+        "plant_taxa": [],
+        "key_topics": [],
+        "climate_region": "",
+        "skill_depth": "",
+        "custom_group": (custom_group or "").strip(),
+        "publisher_cover_url": "",
+        "ai_model": "",
+        "enrichment_sources": "",
+    }
+    record = enrich_bibliographic_metadata(seed)
+    if not record.get("title"):
+        raise ValueError(f"No matching book found for '{raw}' in Open Library or Google Books")
+    record = classify_text_with_gemini_if_available(record)
+    record["primary_specialty"] = _normalize_specialty(record.get("primary_specialty", ""))
+    record["book_role"] = _normalize_role(record.get("book_role", ""))
+
+    # Download publisher cover into local photos archive if available
+    stored_photos: list[dict[str, Any]] = []
+    if record.get("publisher_cover_url"):
+        try:
+            req = urllib.request.Request(
+                record["publisher_cover_url"],
+                headers={"User-Agent": "PhotoBookCatalog/1.0", "Accept": "image/jpeg,*/*;q=0.8"},
+            )
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                img_b = resp.read()
+            if len(img_b) > 1500:
+                ph = store_photo_bytes(img_b)
+                ph["source_url"] = record["publisher_cover_url"]
+                ph["photo_role"] = "cover"
+                stored_photos.append(ph)
+        except Exception:
+            pass
+
+    book_id = make_id("bk")
+    ts = now_iso()
+    primary_photo_id = stored_photos[0]["id"] if stored_photos else ""
+
+    with DB_LOCK:
+        conn = get_db()
+        try:
+            conn.execute(
+                """
+                INSERT INTO books (
+                    id, title, subtitle, authors_json, contributors_json, isbn_13, isbn_10,
+                    publisher, publication_year, edition, binding_format, page_count, language,
+                    lc_classification, dewey_decimal, physical_condition, condition_notes,
+                    default_description, primary_specialty, book_role, plant_taxa_json,
+                    key_topics_json, climate_region, skill_depth, custom_group,
+                    primary_photo_id, publisher_cover_url, source_type, ai_model,
+                    enrichment_sources, created_at, updated_at
+                ) VALUES (
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                )
+                """,
+                (
+                    book_id,
+                    record["title"],
+                    record["subtitle"],
+                    json.dumps(record["authors"]),
+                    json.dumps(record["contributors"]),
+                    record["isbn_13"],
+                    record["isbn_10"],
+                    record["publisher"],
+                    record["publication_year"],
+                    record["edition"],
+                    record["binding_format"],
+                    record["page_count"],
+                    record["language"],
+                    record["lc_classification"],
+                    record["dewey_decimal"],
+                    record["physical_condition"],
+                    record["condition_notes"],
+                    record["default_description"],
+                    record["primary_specialty"],
+                    record["book_role"],
+                    json.dumps(record["plant_taxa"]),
+                    json.dumps(record["key_topics"]),
+                    record["climate_region"],
+                    record["skill_depth"],
+                    record["custom_group"],
+                    primary_photo_id,
+                    record["publisher_cover_url"],
+                    "isbn_lookup",
+                    record["ai_model"],
+                    record["enrichment_sources"],
+                    ts,
+                    ts,
+                ),
+            )
+            for idx, ph in enumerate(stored_photos):
+                conn.execute(
+                    """
+                    INSERT INTO book_photos (
+                        id, book_id, gphoto_media_id, source_url, file_name, thumb_name,
+                        width, height, photo_role, sort_order, captured_ts_ms, sha256, created_at
+                    ) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, 'cover', ?, 0, ?, ?)
+                    """,
+                    (
+                        ph["id"],
+                        book_id,
+                        ph.get("source_url", ""),
+                        ph["file_name"],
+                        ph["thumb_name"],
+                        ph.get("width", 0),
+                        ph.get("height", 0),
+                        idx,
+                        ph.get("sha256", ""),
+                        ts,
+                    ),
+                )
+            recompute_automatic_pairings(conn)
+            conn.commit()
+        finally:
+            conn.close()
+
+    SnapshotManager.create_snapshot(trigger="auto_scan", label=f"ISBN Add: {record['title'][:48]}")
+    add_log(f"Cataloged via ISBN/Query: '{record['title']}' (ISBN={record['isbn_13'] or 'n/a'})", "success")
+    return {"book_id": book_id, "title": record["title"]}
+
+
+def run_album_scan(immediate: bool = False) -> dict[str, Any]:
+    """Polls a connected Google Photos shared album, archives new photos, segments books, catalogs, and snapshots."""
+    cfg = get_album_config()
+    album_url = (cfg.get("album_url") or "").strip()
+    if not album_url:
+        return {"ok": True, "connected": False, "status": "not_connected", "created": 0}
+
+    if not SCAN_LOCK.acquire(blocking=False):
+        return {"ok": True, "connected": True, "status": "already_scanning", "created": 0}
+
+    try:
+        parsed = fetch_google_photos_album(album_url)
+        items = parsed["items"]
+        album_title = parsed["album_title"]
+        now_ts = time.time()
+        settle_sec = int(cfg.get("settle_sec", DEFAULT_SETTLE_SECONDS))
+
+        ready_rows: list[dict[str, Any]] = []
+        with DB_LOCK:
+            conn = get_db()
+            try:
+                existing = {
+                    r["media_id"]: dict(r)
+                    for r in conn.execute("SELECT * FROM seen_album_media").fetchall()
+                }
+                for it in items:
+                    mid = it["id"]
+                    if mid not in existing:
+                        conn.execute(
+                            """
+                            INSERT INTO seen_album_media (media_id, first_seen_at, raw_url, width, height, ts_ms, status)
+                            VALUES (?, ?, ?, ?, ?, ?, 'pending')
+                            """,
+                            (mid, now_ts, it["url"], it["width"], it["height"], it["ts_ms"]),
+                        )
+                        existing[mid] = {
+                            "media_id": mid,
+                            "first_seen_at": now_ts,
+                            "raw_url": it["url"],
+                            "width": it["width"],
+                            "height": it["height"],
+                            "ts_ms": it["ts_ms"],
+                            "status": "pending",
+                        }
+                    elif existing[mid]["status"] == "pending":
+                        # Refresh potentially rotating lh3 URL
+                        conn.execute(
+                            "UPDATE seen_album_media SET raw_url = ? WHERE media_id = ?",
+                            (it["url"], mid),
+                        )
+                        existing[mid]["raw_url"] = it["url"]
+                conn.commit()
+
+                pending = [v for v in existing.values() if v["status"] == "pending"]
+                if pending:
+                    newest_seen = max(float(v["first_seen_at"]) for v in pending)
+                    if immediate or (now_ts - newest_seen >= settle_sec):
+                        ready_rows = pending
+                    else:
+                        status_msg = f"waiting_settle ({len(pending)} new photo(s))"
+                        save_album_config(
+                            {
+                                "album_title": album_title,
+                                "album_photo_count": len(items),
+                                "last_poll_at": now_iso(),
+                                "last_poll_status": status_msg,
+                            }
+                        )
+                        return {
+                            "ok": True,
+                            "connected": True,
+                            "album_title": album_title,
+                            "album_photo_count": len(items),
+                            "pending_count": len(pending),
+                            "created": 0,
+                            "status": status_msg,
+                        }
+            finally:
+                conn.close()
+
+        created_books: list[dict[str, Any]] = []
+        if ready_rows:
+            add_log(f"Downloading {len(ready_rows)} new photo(s) from Google Photos album '{album_title}'...", "info")
+            stored_batch: list[dict[str, Any]] = []
+            for row in ready_rows:
+                try:
+                    raw_b = download_gphoto_bytes(row["raw_url"], max_dim=1600)
+                    ph = store_photo_bytes(raw_b)
+                    ph["gphoto_media_id"] = row["media_id"]
+                    ph["source_url"] = row["raw_url"]
+                    ph["captured_ts_ms"] = int(row.get("ts_ms") or 0)
+                    stored_batch.append(ph)
+                except Exception as exc:
+                    add_log(f"Failed downloading album photo {row['media_id']}: {exc}", "error")
+                    with DB_LOCK:
+                        conn = get_db()
+                        try:
+                            conn.execute(
+                                "UPDATE seen_album_media SET status = 'error', error_msg = ? WHERE media_id = ?",
+                                (str(exc)[:300], row["media_id"]),
+                            )
+                            conn.commit()
+                        finally:
+                            conn.close()
+
+            if stored_batch:
+                book_groups = partition_photos_into_books(stored_batch, mode="auto")
+                for grp in book_groups:
+                    try:
+                        res = create_book_from_stored_photos(grp, source_type="google_photos")
+                        created_books.append(res)
+                        ts_done = now_iso()
+                        with DB_LOCK:
+                            conn = get_db()
+                            try:
+                                for ph in grp:
+                                    conn.execute(
+                                        """
+                                        UPDATE seen_album_media
+                                        SET status = 'cataloged', processed_at = ?, book_id = ?, error_msg = ''
+                                        WHERE media_id = ?
+                                        """,
+                                        (ts_done, res["book_id"], ph["gphoto_media_id"]),
+                                    )
+                                conn.commit()
+                            finally:
+                                conn.close()
+                    except Exception as exc:
+                        add_log(f"Failed cataloging photo batch: {exc}", "error")
+
+            if created_books:
+                SnapshotManager.create_snapshot(
+                    trigger="auto_scan",
+                    label=f"Album Sync: +{len(created_books)} volume(s) from {album_title}",
+                )
+
+        status_msg = f"synced (+{len(created_books)} new)" if created_books else ("empty_album" if len(items) == 0 else "up_to_date")
+        save_album_config(
+            {
+                "album_title": album_title,
+                "album_photo_count": len(items),
+                "last_poll_at": now_iso(),
+                "last_poll_status": status_msg,
+            }
+        )
+        return {
+            "ok": True,
+            "connected": True,
+            "album_title": album_title,
+            "album_photo_count": len(items),
+            "created": len(created_books),
+            "books": created_books,
+            "status": status_msg,
+        }
+    except Exception as exc:
+        add_log(f"Album scan error: {exc}", "error")
+        save_album_config(
+            {
+                "last_poll_at": now_iso(),
+                "last_poll_status": f"error: {str(exc)[:120]}",
+            }
+        )
+        return {"ok": False, "error": str(exc)}
+    finally:
+        SCAN_LOCK.release()
+
+
+def _background_poller_loop() -> None:
+    time.sleep(5)
+    while True:
+        cfg = get_album_config()
+        interval = max(30, int(cfg.get("poll_interval_sec", DEFAULT_POLL_INTERVAL)))
+        if cfg.get("album_url"):
+            try:
+                run_album_scan(immediate=False)
+            except Exception as exc:
+                add_log(f"Background poller exception: {exc}", "error")
+        time.sleep(interval)
+
+
+# ---------------------------------------------------------------------------
+# Zero-Dependency Native Exports: Excel (.xlsx), Illustrated PDF (.pdf), CSV, JSON
+# ---------------------------------------------------------------------------
+
+def _xml_clean(val: Any) -> str:
+    s = str(val if val is not None else "")
+    # Strip illegal XML 1.0 control characters
+    s = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", s)
+    return xml_escape(s)
+
+
+def _col_letter(idx: int) -> str:
+    out = ""
+    n = idx + 1
+    while n > 0:
+        n, rem = divmod(n - 1, 26)
+        out = chr(65 + rem) + out
+    return out
+
+
+def _build_worksheet_xml(
+    headers: list[str],
+    rows: list[list[Any]],
+    col_widths: list[int],
+    freeze_header: bool = True,
+    autofilter: bool = True,
+) -> str:
+    last_col = _col_letter(len(headers) - 1)
+    last_row = max(1, len(rows) + 1)
+
+    cols_xml = "".join(
+        f'<col min="{i + 1}" max="{i + 1}" width="{w}" customWidth="1"/>'
+        for i, w in enumerate(col_widths)
+    )
+    pane_xml = (
+        '<sheetViews><sheetView workbookViewId="0">'
+        '<pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/>'
+        "</sheetView></sheetViews>"
+        if freeze_header
+        else '<sheetViews><sheetView workbookViewId="0"/></sheetViews>'
+    )
+
+    row_xmls: list[str] = []
+    # Header row (style 1 = bold white on dark botanical green)
+    hdr_cells = []
+    for c_idx, h in enumerate(headers):
+        ref = f"{_col_letter(c_idx)}1"
+        hdr_cells.append(f'<c r="{ref}" s="1" t="inlineStr"><is><t>{_xml_clean(h)}</t></is></c>')
+    row_xmls.append(f'<row r="1" ht="24" customHeight="1">{"".join(hdr_cells)}</row>')
+
+    # Data rows
+    for r_idx, row in enumerate(rows, start=2):
+        style_base = 3 if (r_idx % 2 == 1) else 2
+        cells = []
+        for c_idx, val in enumerate(row):
+            ref = f"{_col_letter(c_idx)}{r_idx}"
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                cells.append(f'<c r="{ref}" s="{style_base}"><v>{val}</v></c>')
+            else:
+                txt = _xml_clean(val)
+                cells.append(f'<c r="{ref}" s="{style_base}" t="inlineStr"><is><t xml:space="preserve">{txt}</t></is></c>')
+        row_xmls.append(f'<row r="{r_idx}">{"".join(cells)}</row>')
+
+    af_xml = f'<autoFilter ref="A1:{last_col}{last_row}"/>' if autofilter else ""
+
+    return (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        f"{pane_xml}"
+        f"<cols>{cols_xml}</cols>"
+        f"<sheetData>{''.join(row_xmls)}</sheetData>"
+        f"{af_xml}"
+        "</worksheet>"
+    )
+
+
+def build_xlsx_bytes(catalog: dict[str, Any]) -> bytes:
+    """Generates a native styled 3-worksheet Excel .xlsx workbook using pure Python stdlib."""
+    books = catalog.get("books") or []
+    pairings = catalog.get("pairings") or []
+    stats = catalog.get("stats") or {}
+    groupings = catalog.get("groupings") or {}
+
+    # Sheet 1: Library Catalog
+    s1_headers = [
+        "ID", "Title", "Subtitle", "Authors", "ISBN-13", "ISBN-10", "Publisher", "Year",
+        "Edition", "Format", "Condition", "Primary Specialty", "Book Role",
+        "Plant / Taxa Focus", "Key Topics", "Climate / Region", "Call Number", "Pages",
+        "Custom Group", "Default Description", "Curator Annotations", "Paired Books",
+        "Photos", "Added Date",
+    ]
+    s1_widths = [14, 34, 24, 24, 16, 13, 22, 8, 14, 16, 16, 28, 22, 26, 28, 20, 14, 8, 18, 46, 46, 30, 8, 20]
+    s1_rows = []
+    for b in books:
+        ann_text = "\n\n".join(
+            f"[{a.get('note_type', 'note').upper()} | {a.get('created_at', '')[:10]}] {a.get('content', '')}"
+            for a in (b.get("annotations") or [])
+        )
+        paired_text = "; ".join(
+            f"{p.get('partner_title', '')} ({p.get('pairing_type', '')})"
+            for p in (b.get("pairings") or [])
+        )
+        call_num = " / ".join(x for x in (b.get("lc_classification"), b.get("dewey_decimal")) if x)
+        s1_rows.append([
+            b.get("id", ""),
+            b.get("title", ""),
+            b.get("subtitle", ""),
+            "; ".join(b.get("authors") or []),
+            b.get("isbn_13", ""),
+            b.get("isbn_10", ""),
+            b.get("publisher", ""),
+            b.get("publication_year") if b.get("publication_year") is not None else "",
+            b.get("edition", ""),
+            b.get("binding_format", ""),
+            b.get("physical_condition", ""),
+            b.get("primary_specialty", ""),
+            b.get("book_role", ""),
+            ", ".join(b.get("plant_taxa") or []),
+            ", ".join(b.get("key_topics") or []),
+            b.get("climate_region", ""),
+            call_num,
+            b.get("page_count") if b.get("page_count") is not None else "",
+            b.get("custom_group", ""),
+            b.get("default_description", ""),
+            ann_text,
+            paired_text,
+            len(b.get("photos") or []),
+            str(b.get("created_at", ""))[:19],
+        ])
+
+    # Sheet 2: Groupings & Pairings
+    s2_headers = ["Section", "Category / Pairing Type", "Volume A / Group", "Volume B / Members", "Affinity %", "Relationship / Notes"]
+    s2_widths = [18, 24, 34, 42, 12, 48]
+    s2_rows = []
+    book_title_map = {b["id"]: b["title"] for b in books}
+    for grp in groupings.get("by_specialty") or []:
+        titles = "; ".join(book_title_map.get(bid, bid) for bid in grp.get("book_ids") or [])
+        s2_rows.append(["Specialty Cluster", "Micro-Specialty", grp["name"], titles, grp["count"], f"{grp['count']} volume(s)"])
+    for p in pairings:
+        s2_rows.append([
+            "Book Pairing",
+            p.get("pairing_type", ""),
+            p.get("book_a_title", ""),
+            p.get("book_b_title", ""),
+            round(float(p.get("affinity_score", 0.0)) * 100, 1),
+            p.get("reason", ""),
+        ])
+
+    # Sheet 3: Inventory Statistics
+    s3_headers = ["Dimension", "Category / Metric", "Count / Value"]
+    s3_widths = [24, 38, 16]
+    s3_rows = [
+        ["Overview", "Total Cataloged Volumes", stats.get("total_books", 0)],
+        ["Overview", "Total Archived Photos", stats.get("total_photos", 0)],
+        ["Overview", "Specialty Clusters", stats.get("specialty_count", 0)],
+        ["Overview", "Book Pairings", stats.get("total_pairings", 0)],
+        ["Overview", "Annotated Volumes", stats.get("annotated_books", 0)],
+        ["Overview", "Total Curator Annotations", stats.get("total_annotations", 0)],
+        ["Overview", "ISBN-Verified Volumes", stats.get("isbn_verified_books", 0)],
+        ["Overview", "Multi-Photo Volumes", stats.get("multi_photo_books", 0)],
+    ]
+    for item in stats.get("by_specialty") or []:
+        s3_rows.append(["By Specialty", item["label"], item["count"]])
+    for item in stats.get("by_role") or []:
+        s3_rows.append(["By Book Role", item["label"], item["count"]])
+    for item in stats.get("by_format") or []:
+        s3_rows.append(["By Binding Format", item["label"], item["count"]])
+    for item in stats.get("by_decade") or []:
+        s3_rows.append(["By Publication Decade", item["label"], item["count"]])
+
+    sheet1_xml = _build_worksheet_xml(s1_headers, s1_rows, s1_widths)
+    sheet2_xml = _build_worksheet_xml(s2_headers, s2_rows, s2_widths)
+    sheet3_xml = _build_worksheet_xml(s3_headers, s3_rows, s3_widths)
+
+    content_types = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        '<Default Extension="xml" ContentType="application/xml"/>'
+        '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+        '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>'
+        '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+        '<Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+        '<Override PartName="/xl/worksheets/sheet3.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+        "</Types>"
+    )
+    root_rels = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>'
+        "</Relationships>"
+    )
+    workbook_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+        "<sheets>"
+        '<sheet name="Library Catalog" sheetId="1" r:id="rId1"/>'
+        '<sheet name="Groupings &amp; Pairings" sheetId="2" r:id="rId2"/>'
+        '<sheet name="Inventory Summary" sheetId="3" r:id="rId3"/>'
+        "</sheets>"
+        "</workbook>"
+    )
+    workbook_rels = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>'
+        '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/>'
+        '<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet3.xml"/>'
+        '<Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>'
+        "</Relationships>"
+    )
+    styles_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        "<fonts count=\"2\">"
+        '<font><sz val="10"/><name val="Calibri"/><color rgb="FF18221D"/></font>'
+        '<font><b/><sz val="10"/><name val="Calibri"/><color rgb="FFFFFFFF"/></font>'
+        "</fonts>"
+        "<fills count=\"4\">"
+        '<fill><patternFill patternType="none"/></fill>'
+        '<fill><patternFill patternType="gray125"/></fill>'
+        '<fill><patternFill patternType="solid"><fgColor rgb="FF123524"/><bgColor indexed="64"/></patternFill></fill>'
+        '<fill><patternFill patternType="solid"><fgColor rgb="FFF3F8F5"/><bgColor indexed="64"/></patternFill></fill>'
+        "</fills>"
+        "<borders count=\"2\">"
+        "<border><left/><right/><top/><bottom/><diagonal/></border>"
+        '<border><left style="thin"><color rgb="FFD5E2DA"/></left><right style="thin"><color rgb="FFD5E2DA"/></right>'
+        '<top style="thin"><color rgb="FFD5E2DA"/></top><bottom style="thin"><color rgb="FFD5E2DA"/></bottom><diagonal/></border>'
+        "</borders>"
+        "<cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs>"
+        "<cellXfs count=\"4\">"
+        '<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>'
+        '<xf numFmtId="0" fontId="1" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1">'
+        '<alignment vertical="center" wrapText="1"/></xf>'
+        '<xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyBorder="1" applyAlignment="1">'
+        '<alignment vertical="top" wrapText="1"/></xf>'
+        '<xf numFmtId="0" fontId="0" fillId="3" borderId="1" xfId="0" applyFill="1" applyBorder="1" applyAlignment="1">'
+        '<alignment vertical="top" wrapText="1"/></xf>'
+        "</cellXfs>"
+        "</styleSheet>"
+    )
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("[Content_Types].xml", content_types)
+        zf.writestr("_rels/.rels", root_rels)
+        zf.writestr("xl/workbook.xml", workbook_xml)
+        zf.writestr("xl/_rels/workbook.xml.rels", workbook_rels)
+        zf.writestr("xl/styles.xml", styles_xml)
+        zf.writestr("xl/worksheets/sheet1.xml", sheet1_xml)
+        zf.writestr("xl/worksheets/sheet2.xml", sheet2_xml)
+        zf.writestr("xl/worksheets/sheet3.xml", sheet3_xml)
+    return buf.getvalue()
+
+
+def _pdf_escape(text: str) -> bytes:
+    """Encodes text to WinAnsi (cp1252) and escapes PDF string delimiters."""
+    s = (
+        str(text or "")
+        .replace("\u2014", "--")
+        .replace("\u2013", "-")
+        .replace("\u2018", "'")
+        .replace("\u2019", "'")
+        .replace("\u201c", '"')
+        .replace("\u201d", '"')
+        .replace("\u2194", "<->")
+        .replace("\u2022", "-")
+    )
+    raw = s.encode("cp1252", errors="replace")
+    out = bytearray()
+    for b in raw:
+        if b in (ord("("), ord(")"), ord("\\")):
+            out.append(ord("\\"))
+            out.append(b)
+        elif b < 32:
+            out.append(32)
+        else:
+            out.append(b)
+    return bytes(out)
+
+
+def _wrap_text(text: str, max_chars: int) -> list[str]:
+    clean = re.sub(r"\s+", " ", str(text or "").strip())
+    if not clean:
+        return []
+    words = clean.split(" ")
+    lines: list[str] = []
+    cur = ""
+    for w in words:
+        if not cur:
+            cur = w[:max_chars] if len(w) > max_chars else w
+        elif len(cur) + 1 + len(w) <= max_chars:
+            cur += " " + w
+        else:
+            lines.append(cur)
+            cur = w[:max_chars] if len(w) > max_chars else w
+    if cur:
+        lines.append(cur)
+    return lines
+
+
+def build_pdf_bytes(catalog: dict[str, Any], pdir: Path | None = None) -> bytes:
+    """
+    Pure-Python native PDF 1.4 illustrated book catalog generator with embedded
+    baseline sRGB JPEG cover thumbnails (/Filter /DCTDecode /ColorSpace /DeviceRGB).
+    US Letter (612 x 792 pt).
+    """
+    pdir = pdir or photos_dir()
+    books = catalog.get("books") or []
+    stats = catalog.get("stats") or {}
+    cfg = get_album_config()
+    col_label = (cfg.get("album_title") or COLLECTION_NAME).upper()
+
+    # Collect embedded baseline RGB JPEG thumbnails
+    image_objs: dict[str, dict[str, Any]] = {}
+    for b in books:
+        pid = b.get("primary_photo_id") or ""
+        if not pid and b.get("photos"):
+            pid = b["photos"][0]["id"]
+        if not pid or pid in image_objs:
+            continue
+        thumb_path = pdir / f"{pid}_thumb.jpg"
+        if not thumb_path.exists():
+            thumb_path = pdir / f"{pid}.jpg"
+        if thumb_path.exists():
+            jbytes = thumb_path.read_bytes()
+            w, h, comps, is_base = parse_jpeg_info(jbytes)
+            if w > 0 and h > 0 and comps == 3 and is_base:
+                image_objs[pid] = {
+                    "name": f"Im{len(image_objs) + 1}",
+                    "bytes": jbytes,
+                    "w": w,
+                    "h": h,
+                }
+
+    pages_streams: list[bytes] = []
+    cur_ops: list[bytes] = []
+    y = 756.0
+    margin_l = 42.0
+    page_w = 612.0
+    usable_w = page_w - 2 * margin_l
+
+    def draw_rect(x: float, ry: float, rw: float, rh: float, fill_rgb: tuple[float, float, float] | None = None, stroke_rgb: tuple[float, float, float] | None = None, lw: float = 0.6) -> None:
+        parts = ["q"]
+        if fill_rgb:
+            parts.append(f"{fill_rgb[0]:.3f} {fill_rgb[1]:.3f} {fill_rgb[2]:.3f} rg")
+        if stroke_rgb:
+            parts.append(f"{lw:.2f} w {stroke_rgb[0]:.3f} {stroke_rgb[1]:.3f} {stroke_rgb[2]:.3f} RG")
+        op = "B" if (fill_rgb and stroke_rgb) else ("f" if fill_rgb else "S")
+        parts.append(f"{x:.2f} {ry:.2f} {rw:.2f} {rh:.2f} re {op} Q")
+        cur_ops.append((" ".join(parts) + "\n").encode("ascii"))
+
+    def draw_text(x: float, ty: float, text: str, font: str = "F1", size: float = 9.5, rgb: tuple[float, float, float] = (0.10, 0.14, 0.12)) -> None:
+        esc = _pdf_escape(text)
+        cur_ops.append(
+            f"BT {rgb[0]:.3f} {rgb[1]:.3f} {rgb[2]:.3f} rg /{font} {size:.1f} Tf {x:.2f} {ty:.2f} Td (".encode("ascii")
+            + esc
+            + b") Tj ET\n"
+        )
+
+    def start_new_page() -> None:
+        nonlocal cur_ops, y
+        if cur_ops:
+            pages_streams.append(b"".join(cur_ops))
+        cur_ops = []
+        # Subtle running header on continuation pages
+        draw_text(margin_l, 766, f"{col_label} // PHOTO-CENTRIC BOOK INVENTORY CATALOG", "F2", 8.0, (0.07, 0.25, 0.17))
+        draw_rect(margin_l, 760, usable_w, 0.7, fill_rgb=(0.80, 0.86, 0.83))
+        y = 744.0
+
+    # --- Page 1 Hero Header ---
+    draw_rect(margin_l, 690, usable_w, 66, fill_rgb=(0.06, 0.18, 0.13))
+    draw_text(margin_l + 14, 734, f"{col_label} // PHOTO-CENTRIC BOOK INVENTORY", "F2", 14.5, (1.0, 1.0, 1.0))
+    draw_text(
+        margin_l + 14,
+        716,
+        f"Generated {dt.datetime.now(dt.timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}  |  Illustrated Catalog & Curator Annotations",
+        "F1",
+        8.5,
+        (0.75, 0.92, 0.84),
+    )
+    kpi_line = (
+        f"Volumes: {stats.get('total_books', 0)}   |   Photos: {stats.get('total_photos', 0)}   |   "
+        f"Specialties: {stats.get('specialty_count', 0)}   |   Pairings: {stats.get('total_pairings', 0)}   |   "
+        f"Annotated: {stats.get('annotated_books', 0)}"
+    )
+    draw_text(margin_l + 14, 700, kpi_line, "F4", 8.5, (0.98, 0.84, 0.38))
+    y = 674.0
+
+    # Compact specialty summary strip on Page 1
+    top_specs = (stats.get("by_specialty") or [])[:6]
+    if top_specs:
+        draw_text(margin_l, y, "SPECIALTY DISTRIBUTION", "F2", 8.5, (0.07, 0.25, 0.17))
+        y -= 13
+        max_c = max(s["count"] for s in top_specs) or 1
+        for sp in top_specs:
+            bar_w = (sp["count"] / max_c) * 210.0
+            draw_text(margin_l, y, f"{sp['label'][:36]}", "F1", 8.0, (0.20, 0.26, 0.23))
+            draw_rect(margin_l + 185, y - 1.5, max(4.0, bar_w), 7.5, fill_rgb=(0.09, 0.48, 0.33))
+            draw_text(margin_l + 185 + bar_w + 6, y, str(sp["count"]), "F2", 8.0, (0.07, 0.25, 0.17))
+            y -= 12.5
+        y -= 8
+        draw_rect(margin_l, y + 4, usable_w, 0.8, fill_rgb=(0.80, 0.86, 0.83))
+        y -= 10
+
+    if not books:
+        draw_rect(margin_l, y - 48, usable_w, 48, fill_rgb=(0.95, 0.97, 0.96), stroke_rgb=(0.80, 0.86, 0.83))
+        draw_text(margin_l + 14, y - 22, "Library Vault Ready (0 Volumes Cataloged)", "F2", 11.0, (0.08, 0.24, 0.17))
+        draw_text(
+            margin_l + 14,
+            y - 37,
+            "Add book photos to the connected Google Photos album or upload cover/ISBN photos to populate this illustrated catalog.",
+            "F1",
+            8.5,
+            (0.32, 0.39, 0.36),
+        )
+    else:
+        for idx, b in enumerate(books, start=1):
+            desc_lines = _wrap_text(b.get("default_description") or "No description yet.", 78)[:5]
+            anns = b.get("annotations") or []
+            ann_lines: list[str] = []
+            for a in anns[:3]:
+                prefix = f"[{a.get('note_type', 'note').replace('_', ' ').upper()}] "
+                ann_lines.extend(_wrap_text(prefix + (a.get("content") or ""), 74)[:3])
+            ann_lines = ann_lines[:6]
+
+            paired_str = ""
+            if b.get("pairings"):
+                paired_str = "Paired with: " + "; ".join(
+                    f"{p.get('partner_title', '')[:34]} ({p.get('pairing_type', '').replace('_', ' ')})"
+                    for p in b["pairings"][:2]
+                )
+
+            # Estimate card height dynamically
+            text_h = 46 + len(desc_lines) * 10.5
+            if ann_lines:
+                text_h += 18 + len(ann_lines) * 10.0
+            if paired_str:
+                text_h += 14
+            card_h = max(108.0, text_h + 14.0)
+
+            if y - card_h < 48.0:
+                start_new_page()
+
+            card_bottom = y - card_h
+            draw_rect(margin_l, card_bottom, usable_w, card_h, fill_rgb=(0.985, 0.992, 0.988), stroke_rgb=(0.82, 0.88, 0.85), lw=0.7)
+
+            # Left column: embedded JPEG cover thumbnail or clean placeholder
+            box_x, box_y, box_w, box_h = margin_l + 10.0, y - 100.0, 68.0, 90.0
+            pid = b.get("primary_photo_id") or (b["photos"][0]["id"] if b.get("photos") else "")
+            im = image_objs.get(pid)
+            if im:
+                scale = min(box_w / im["w"], box_h / im["h"])
+                dw, dh = im["w"] * scale, im["h"] * scale
+                ix = box_x + (box_w - dw) / 2.0
+                iy = box_y + (box_h - dh) / 2.0
+                cur_ops.append(
+                    f"q {dw:.2f} 0 0 {dh:.2f} {ix:.2f} {iy:.2f} cm /{im['name']} Do Q\n".encode("ascii")
+                )
+                draw_rect(ix, iy, dw, dh, stroke_rgb=(0.72, 0.78, 0.75), lw=0.5)
+            else:
+                draw_rect(box_x, box_y, box_w, box_h, fill_rgb=(0.91, 0.95, 0.93), stroke_rgb=(0.76, 0.84, 0.80))
+                draw_text(box_x + 12, box_y + 46, "NO PHOTO", "F4", 7.5, (0.42, 0.50, 0.46))
+
+            # Right column: bibliographic metadata
+            tx = margin_l + 90.0
+            ty = y - 16.0
+            title_full = b.get("title", "Untitled")
+            if b.get("subtitle"):
+                title_full += f": {b['subtitle']}"
+            draw_text(tx, ty, f"{idx:02d}. {title_full[:72]}", "F2", 10.5, (0.05, 0.17, 0.12))
+            ty -= 12.5
+
+            meta_bits = []
+            if b.get("authors"):
+                meta_bits.append(", ".join(b["authors"][:3]))
+            if b.get("publisher"):
+                meta_bits.append(b["publisher"])
+            if b.get("publication_year"):
+                meta_bits.append(str(b["publication_year"]))
+            if b.get("isbn_13") or b.get("isbn_10"):
+                meta_bits.append(f"ISBN {b.get('isbn_13') or b.get('isbn_10')}")
+            draw_text(tx, ty, "  |  ".join(meta_bits)[:92], "F3", 8.2, (0.28, 0.36, 0.32))
+            ty -= 11.5
+
+            tag_line = f"{b.get('primary_specialty', '')}  •  {b.get('book_role', '')}"
+            if b.get("plant_taxa"):
+                tag_line += "  •  Taxa: " + ", ".join(b["plant_taxa"][:3])
+            draw_text(tx, ty, tag_line[:94], "F4", 7.6, (0.06, 0.40, 0.27))
+            ty -= 12.5
+
+            for dl in desc_lines:
+                draw_text(tx, ty, dl, "F1", 8.4, (0.14, 0.18, 0.16))
+                ty -= 10.5
+
+            if ann_lines:
+                ann_box_h = 14.0 + len(ann_lines) * 10.0
+                draw_rect(tx - 3, ty - ann_box_h + 7, usable_w - 98, ann_box_h, fill_rgb=(0.99, 0.96, 0.87), stroke_rgb=(0.86, 0.72, 0.36), lw=0.5)
+                draw_text(tx + 2, ty - 2, "CURATOR ANNOTATIONS", "F2", 7.2, (0.55, 0.36, 0.04))
+                ty -= 11.5
+                for al in ann_lines:
+                    draw_text(tx + 2, ty, al, "F1", 8.0, (0.24, 0.18, 0.06))
+                    ty -= 10.0
+                ty -= 4.0
+
+            if paired_str:
+                draw_text(tx, ty, paired_str[:92], "F3", 7.8, (0.10, 0.32, 0.44))
+
+            y = card_bottom - 10.0
+
+    if cur_ops:
+        pages_streams.append(b"".join(cur_ops))
+
+    # Add Page X of Y footers to every page stream
+    total_pages = len(pages_streams)
+    final_streams: list[bytes] = []
+    for p_idx, strm in enumerate(pages_streams, start=1):
+        footer = (
+            f"BT 0.45 0.52 0.49 rg /F4 7.5 Tf {margin_l:.2f} 24.00 Td "
+            f"(Photo Book Catalog  -  Page {p_idx} of {total_pages}) Tj ET\n"
+        ).encode("ascii")
+        final_streams.append(strm + footer)
+
+    # Assemble PDF 1.4 object table
+    objects: list[bytes] = []
+
+    def add_obj(body: bytes) -> int:
+        objects.append(body)
+        return len(objects)
+
+    # Reserve IDs: 1=Catalog, 2=Pages, 3..6=Fonts
+    add_obj(b"")  # 1
+    add_obj(b"")  # 2
+    f1 = add_obj(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>")
+    f2 = add_obj(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>")
+    f3 = add_obj(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Oblique /Encoding /WinAnsiEncoding >>")
+    f4 = add_obj(b"<< /Type /Font /Subtype /Type1 /BaseFont /Courier /Encoding /WinAnsiEncoding >>")
+
+    xobj_entries: list[str] = []
+    for im in image_objs.values():
+        jb = im["bytes"]
+        header = (
+            f"<< /Type /XObject /Subtype /Image /Width {im['w']} /Height {im['h']} "
+            f"/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length {len(jb)} >>\nstream\n"
+        ).encode("ascii")
+        oid = add_obj(header + jb + b"\nendstream")
+        xobj_entries.append(f"/{im['name']} {oid} 0 R")
+
+    xobj_dict = f"/XObject << {' '.join(xobj_entries)} >>" if xobj_entries else ""
+    res_id = add_obj(
+        f"<< /Font << /F1 {f1} 0 R /F2 {f2} 0 R /F3 {f3} 0 R /F4 {f4} 0 R >> {xobj_dict} >>".encode("ascii")
+    )
+
+    page_ids: list[int] = []
+    for strm in final_streams:
+        cid = add_obj(
+            f"<< /Length {len(strm)} >>\nstream\n".encode("ascii") + strm + b"\nendstream"
+        )
+        pid = add_obj(
+            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources {res_id} 0 R /Contents {cid} 0 R >>".encode("ascii")
+        )
+        page_ids.append(pid)
+
+    kids = " ".join(f"{pid} 0 R" for pid in page_ids)
+    objects[0] = b"<< /Type /Catalog /Pages 2 0 R >>"
+    objects[1] = f"<< /Type /Pages /Kids [ {kids} ] /Count {len(page_ids)} >>".encode("ascii")
+
+    out = bytearray(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
+    offsets: list[int] = [0]
+    for idx, obj in enumerate(objects, start=1):
+        offsets.append(len(out))
+        out.extend(f"{idx} 0 obj\n".encode("ascii"))
+        out.extend(obj)
+        out.extend(b"\nendobj\n")
+
+    xref_pos = len(out)
+    out.extend(f"xref\n0 {len(objects) + 1}\n0000000000 65535 f \n".encode("ascii"))
+    for off in offsets[1:]:
+        out.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+    out.extend(
+        f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("ascii")
+    )
+    return bytes(out)
+
+
+def build_csv_bytes(catalog: dict[str, Any]) -> bytes:
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow([
+        "ID", "Title", "Subtitle", "Authors", "ISBN-13", "ISBN-10", "Publisher", "Year",
+        "Edition", "Format", "Condition", "Primary Specialty", "Book Role",
+        "Plant Taxa", "Key Topics", "Climate Region", "LC Classification", "Dewey Decimal",
+        "Pages", "Custom Group", "Default Description", "Curator Annotations",
+        "Paired Books", "Photo Count", "Created At",
+    ])
+    for b in catalog.get("books") or []:
+        anns = " | ".join(
+            f"[{a.get('note_type', 'note')}] {a.get('content', '')}" for a in (b.get("annotations") or [])
+        )
+        pairs = "; ".join(
+            f"{p.get('partner_title', '')} ({p.get('pairing_type', '')})" for p in (b.get("pairings") or [])
+        )
+        writer.writerow([
+            b.get("id", ""), b.get("title", ""), b.get("subtitle", ""),
+            "; ".join(b.get("authors") or []), b.get("isbn_13", ""), b.get("isbn_10", ""),
+            b.get("publisher", ""), b.get("publication_year") or "", b.get("edition", ""),
+            b.get("binding_format", ""), b.get("physical_condition", ""),
+            b.get("primary_specialty", ""), b.get("book_role", ""),
+            ", ".join(b.get("plant_taxa") or []), ", ".join(b.get("key_topics") or []),
+            b.get("climate_region", ""), b.get("lc_classification", ""), b.get("dewey_decimal", ""),
+            b.get("page_count") or "", b.get("custom_group", ""),
+            b.get("default_description", ""), anns, pairs,
+            len(b.get("photos") or []), b.get("created_at", ""),
+        ])
+    return ("\ufeff" + buf.getvalue()).encode("utf-8")
+
+
+# ---------------------------------------------------------------------------
+# HTTP Server & REST API
+# ---------------------------------------------------------------------------
+
+class CatalogHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt: str, *args: Any) -> None:
+        # Quiet standard access logs except errors
+        pass
+
+    def _send_common_headers(self) -> None:
+        self.send_header("X-Robots-Tag", "noindex, nofollow, noarchive")
+        self.send_header("X-Content-Type-Options", "nosniff")
+
+    def _send_json(self, payload: Any, status: int = 200) -> None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self._send_common_headers()
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_bytes(
+        self,
+        data: bytes,
+        content_type: str,
+        status: int = 200,
+        filename: str | None = None,
+        cache_control: str = "no-store",
+        etag: str | None = None,
+    ) -> None:
+        self.send_response(status)
+        self._send_common_headers()
+        self.send_header("Content-Type", content_type)
+        self.send_header("Cache-Control", cache_control)
+        if etag:
+            self.send_header("ETag", etag)
+        if filename:
+            self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(data)
+
+    def _read_json_body(self) -> dict[str, Any]:
+        length = int(self.headers.get("Content-Length", "0") or "0")
+        if length > MAX_POST_BYTES:
+            raise ValueError(f"Request body exceeds {MAX_POST_BYTES // (1024 * 1024)} MiB limit")
+        if length <= 0:
+            return {}
+        raw = self.rfile.read(length)
+        parsed = json.loads(raw.decode("utf-8"))
+        if not isinstance(parsed, dict):
+            raise ValueError("JSON body must be an object")
+        return parsed
+
+    def _bootstrap_payload(self) -> dict[str, Any]:
+        with DB_LOCK:
+            conn = get_db()
+            try:
+                catalog = get_full_catalog(conn)
+                pending_count = conn.execute(
+                    "SELECT COUNT(*) AS c FROM seen_album_media WHERE status = 'pending'"
+                ).fetchone()["c"]
+                logs = [
+                    dict(r)
+                    for r in conn.execute(
+                        "SELECT id, ts, level, msg FROM activity_logs ORDER BY id DESC LIMIT 40"
+                    ).fetchall()
+                ]
+            finally:
+                conn.close()
+        cfg = get_album_config()
+        snaps = SnapshotManager.list_snapshots()
+        return {
+            "ok": True,
+            "collection_name": cfg.get("collection_name", COLLECTION_NAME),
+            "books": catalog["books"],
+            "pairings": catalog["pairings"],
+            "groupings": catalog["groupings"],
+            "stats": catalog["stats"],
+            "taxonomy": {
+                "specialties": CANONICAL_SPECIALTIES,
+                "roles": CANONICAL_ROLES,
+                "note_types": sorted(VALID_NOTE_TYPES),
+                "photo_roles": sorted(VALID_PHOTO_ROLES),
+            },
+            "album_status": {
+                "connected": bool(cfg.get("album_url")),
+                "album_url": cfg.get("album_url", ""),
+                "album_title": cfg.get("album_title", COLLECTION_NAME),
+                "album_photo_count": cfg.get("album_photo_count", 0),
+                "pending_count": pending_count,
+                "poll_interval_sec": cfg.get("poll_interval_sec", DEFAULT_POLL_INTERVAL),
+                "last_poll_at": cfg.get("last_poll_at"),
+                "last_poll_status": cfg.get("last_poll_status"),
+                "gemini_configured": bool(os.environ.get("GEMINI_API_KEY", "").strip()),
+                "logs": logs,
+            },
+            "snapshots_summary": {
+                "count": len(snaps),
+                "latest": snaps[0] if snaps else None,
+            },
+        }
+
+    def do_HEAD(self) -> None:
+        self.do_GET()
+
+    def do_GET(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        qs = urllib.parse.parse_qs(parsed.query)
+
+        try:
+            if path == "/api/health":
+                self._send_json({"ok": True, "ts": now_iso(), "collection": COLLECTION_NAME})
+                return
+
+            if path == "/api/bootstrap":
+                self._send_json(self._bootstrap_payload())
+                return
+
+            if path == "/api/config/album":
+                cfg = get_album_config()
+                self._send_json({"ok": True, "config": cfg})
+                return
+
+            if path == "/api/snapshots":
+                self._send_json({"ok": True, "snapshots": SnapshotManager.list_snapshots()})
+                return
+
+            m_diff = re.fullmatch(r"/api/snapshots/(snap_[0-9a-zA-Z_]+)/diff", path)
+            if m_diff:
+                self._send_json({"ok": True, "diff": SnapshotManager.diff_snapshot(m_diff.group(1))})
+                return
+
+            m_dl = re.fullmatch(r"/api/snapshots/(snap_[0-9a-zA-Z_]+)/download", path)
+            if m_dl:
+                sid = m_dl.group(1)
+                zbytes = SnapshotManager.build_snapshot_zip(sid)
+                self._send_bytes(zbytes, "application/zip", filename=f"{sid}.zip")
+                return
+
+            m_photo = re.fullmatch(r"/api/photos/(ph_[0-9a-f]+)", path)
+            if m_photo:
+                pid = m_photo.group(1)
+                is_thumb = (qs.get("thumb", ["0"])[0] or "").lower() in ("1", "true", "yes")
+                fp = photos_dir() / (f"{pid}_thumb.jpg" if is_thumb else f"{pid}.jpg")
+                if not fp.exists() and is_thumb:
+                    fp = photos_dir() / f"{pid}.jpg"
+                if not fp.exists():
+                    self._send_json({"ok": False, "error": "Photo not found"}, 404)
+                    return
+                data = fp.read_bytes()
+                etag = f'"{hashlib.md5(data).hexdigest()}"'
+                if self.headers.get("If-None-Match") == etag:
+                    self.send_response(304)
+                    self._send_common_headers()
+                    self.send_header("ETag", etag)
+                    self.end_headers()
+                    return
+                self._send_bytes(
+                    data,
+                    "image/jpeg",
+                    cache_control="public, max-age=31536000, immutable",
+                    etag=etag,
+                )
+                return
+
+            if path == "/api/export":
+                fmt = (qs.get("format", ["xlsx"])[0] or "xlsx").strip().lower()
+                with DB_LOCK:
+                    cat = get_full_catalog()
+                cat = filter_catalog(cat, qs)
+                date_str = dt.datetime.now().strftime("%Y-%m-%d")
+                slug = re.sub(r"[^a-z0-9_-]+", "-", COLLECTION_NAME.lower()).strip("-") or "library"
+                if fmt == "xlsx":
+                    data = build_xlsx_bytes(cat)
+                    self._send_bytes(
+                        data,
+                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        filename=f"{slug}-catalog-{date_str}.xlsx",
+                    )
+                    return
+                if fmt == "pdf":
+                    data = build_pdf_bytes(cat, photos_dir())
+                    self._send_bytes(data, "application/pdf", filename=f"{slug}-catalog-{date_str}.pdf")
+                    return
+                if fmt == "csv":
+                    data = build_csv_bytes(cat)
+                    self._send_bytes(data, "text/csv; charset=utf-8", filename=f"{slug}-catalog-{date_str}.csv")
+                    return
+                if fmt == "json":
+                    data = json.dumps(cat, indent=2, ensure_ascii=False).encode("utf-8")
+                    self._send_bytes(data, "application/json; charset=utf-8", filename=f"{slug}-catalog-{date_str}.json")
+                    return
+                self._send_json({"ok": False, "error": f"Unsupported export format: {fmt}"}, 400)
+                return
+
+            # Optional local static file serving (for standalone open-source execution)
+            if STATIC_DIR is not None and not path.startswith("/api/"):
+                rel = "index.html" if path in ("", "/") else path.lstrip("/")
+                target = (STATIC_DIR / rel).resolve()
+                if str(target).startswith(str(STATIC_DIR.resolve())) and target.is_file():
+                    ctype, _ = mimetypes.guess_type(str(target))
+                    self._send_bytes(target.read_bytes(), ctype or "application/octet-stream", cache_control="no-cache")
+                    return
+
+            self._send_json({"ok": False, "error": "Not found"}, 404)
+        except FileNotFoundError as exc:
+            self._send_json({"ok": False, "error": str(exc)}, 404)
+        except ValueError as exc:
+            self._send_json({"ok": False, "error": str(exc)}, 400)
+        except Exception as exc:
+            add_log(f"GET {path} error: {exc}", "error")
+            self._send_json({"ok": False, "error": str(exc)}, 500)
+
+    def do_POST(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+
+        try:
+            body = self._read_json_body()
+
+            if path == "/api/config/album":
+                album_url = (body.get("album_url") or "").strip()
+                if not album_url:
+                    cfg = save_album_config({"album_url": "", "last_poll_status": "not_connected", "album_photo_count": 0})
+                    add_log("Disconnected Google Photos album URL", "info")
+                    self._send_json({"ok": True, "config": cfg})
+                    return
+                validated = fetch_google_photos_album(album_url)
+                cfg = save_album_config(
+                    {
+                        "album_url": album_url,
+                        "album_title": validated["album_title"],
+                        "album_photo_count": len(validated["items"]),
+                        "last_poll_at": now_iso(),
+                        "last_poll_status": "empty_album" if not validated["items"] else "connected",
+                    }
+                )
+                add_log(
+                    f"Connected Google Photos album '{validated['album_title']}' ({len(validated['items'])} photo(s))",
+                    "success",
+                )
+                sync_res = None
+                if validated["items"]:
+                    sync_res = run_album_scan(immediate=True)
+                self._send_json({"ok": True, "config": cfg, "sync": sync_res, "bootstrap": self._bootstrap_payload()})
+                return
+
+            if path == "/api/album/sync":
+                res = run_album_scan(immediate=True)
+                self._send_json({"ok": res.get("ok", True), "sync": res, "bootstrap": self._bootstrap_payload()})
+                return
+
+            if path == "/api/books/upload":
+                images = body.get("images") or []
+                if not isinstance(images, list) or not images:
+                    raise ValueError("Provide at least one image in 'images'")
+                group_mode = str(body.get("group_mode") or "auto").strip()
+                if group_mode not in ("auto", "single_book", "one_per_photo"):
+                    group_mode = "auto"
+                custom_group = str(body.get("custom_group") or "").strip()
+                stored: list[dict[str, Any]] = []
+                base_ms = int(time.time() * 1000)
+                for idx, item in enumerate(images[:20]):
+                    raw_b = decode_data_url(item.get("data_url", ""))
+                    ph = store_photo_bytes(raw_b)
+                    ph["captured_ts_ms"] = base_ms + idx * 1000
+                    stored.append(ph)
+                groups = partition_photos_into_books(stored, mode=group_mode)
+                created = [
+                    create_book_from_stored_photos(grp, source_type="direct_upload", custom_group=custom_group)
+                    for grp in groups
+                ]
+                SnapshotManager.create_snapshot(
+                    trigger="auto_scan",
+                    label=f"Photo Upload: +{len(created)} volume(s)",
+                )
+                self._send_json({"ok": True, "created": created, "bootstrap": self._bootstrap_payload()})
+                return
+
+            if path == "/api/books/isbn":
+                q = str(body.get("query") or body.get("isbn") or "").strip()
+                custom_group = str(body.get("custom_group") or "").strip()
+                res = create_book_by_isbn_or_query(q, custom_group=custom_group)
+                self._send_json({"ok": True, "created": res, "bootstrap": self._bootstrap_payload()})
+                return
+
+            # Attach photo to existing book
+            m_add_ph = re.fullmatch(r"/api/books/(bk_[0-9a-f]+)/photos", path)
+            if m_add_ph:
+                bid = m_add_ph.group(1)
+                raw_b = decode_data_url(body.get("data_url", ""))
+                role = str(body.get("photo_role") or "detail").strip()
+                if role not in VALID_PHOTO_ROLES:
+                    role = "detail"
+                ph = store_photo_bytes(raw_b)
+                ts = now_iso()
+                with DB_LOCK:
+                    conn = get_db()
+                    try:
+                        if not conn.execute("SELECT 1 FROM books WHERE id = ?", (bid,)).fetchone():
+                            raise FileNotFoundError("Book not found")
+                        mx = conn.execute("SELECT COALESCE(MAX(sort_order), -1) AS m FROM book_photos WHERE book_id = ?", (bid,)).fetchone()["m"]
+                        conn.execute(
+                            """
+                            INSERT INTO book_photos (id, book_id, gphoto_media_id, source_url, file_name, thumb_name, width, height, photo_role, sort_order, captured_ts_ms, sha256, created_at)
+                            VALUES (?, ?, NULL, '', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (ph["id"], bid, ph["file_name"], ph["thumb_name"], ph["width"], ph["height"], role, mx + 1, int(time.time() * 1000), ph["sha256"], ts),
+                        )
+                        conn.execute("UPDATE books SET updated_at = ? WHERE id = ?", (ts, bid))
+                        conn.commit()
+                    finally:
+                        conn.close()
+                note_edit_for_milestone_snapshot("Photo attached checkpoint")
+                self._send_json({"ok": True, "photo_id": ph["id"], "bootstrap": self._bootstrap_payload()})
+                return
+
+            # Split one photo off a multi-photo book into its own newly scanned book
+            m_split = re.fullmatch(r"/api/books/(bk_[0-9a-f]+)/split-photo", path)
+            if m_split:
+                bid = m_split.group(1)
+                pid = str(body.get("photo_id") or "").strip()
+                SnapshotManager.create_snapshot(trigger="pre_split", label=f"Pre-split safety ({bid})")
+                with DB_LOCK:
+                    conn = get_db()
+                    try:
+                        photos = conn.execute(
+                            "SELECT * FROM book_photos WHERE book_id = ? ORDER BY sort_order ASC", (bid,)
+                        ).fetchall()
+                        if len(photos) < 2:
+                            raise ValueError("Cannot split a book that only has 1 photo")
+                        target = next((dict(p) for p in photos if p["id"] == pid), None)
+                        if not target:
+                            raise FileNotFoundError("Photo not found on this book")
+                        fp = photos_dir() / target["file_name"]
+                        if not fp.exists():
+                            raise FileNotFoundError("Stored photo file missing on disk")
+                        raw_bytes = fp.read_bytes()
+                        conn.execute("DELETE FROM book_photos WHERE id = ?", (pid,))
+                        remaining = [p["id"] for p in photos if p["id"] != pid]
+                        conn.execute(
+                            "UPDATE books SET primary_photo_id = ?, updated_at = ? WHERE id = ? AND primary_photo_id = ?",
+                            (remaining[0], now_iso(), bid, pid),
+                        )
+                        conn.commit()
+                    finally:
+                        conn.close()
+                new_ph = store_photo_bytes(raw_bytes)
+                new_ph["gphoto_media_id"] = target.get("gphoto_media_id")
+                new_ph["captured_ts_ms"] = target.get("captured_ts_ms", 0)
+                res = create_book_from_stored_photos([new_ph], source_type="split")
+                self._send_json({"ok": True, "new_book": res, "bootstrap": self._bootstrap_payload()})
+                return
+
+            # Merge another book into this book
+            m_merge = re.fullmatch(r"/api/books/(bk_[0-9a-f]+)/merge", path)
+            if m_merge:
+                target_id = m_merge.group(1)
+                source_id = str(body.get("source_book_id") or "").strip()
+                if not source_id or source_id == target_id:
+                    raise ValueError("Provide a distinct source_book_id to merge")
+                SnapshotManager.create_snapshot(trigger="pre_merge", label=f"Pre-merge safety ({source_id} -> {target_id})")
+                with DB_LOCK:
+                    conn = get_db()
+                    try:
+                        if not conn.execute("SELECT 1 FROM books WHERE id = ?", (target_id,)).fetchone():
+                            raise FileNotFoundError("Target book not found")
+                        if not conn.execute("SELECT 1 FROM books WHERE id = ?", (source_id,)).fetchone():
+                            raise FileNotFoundError("Source book not found")
+                        mx = conn.execute("SELECT COALESCE(MAX(sort_order), -1) AS m FROM book_photos WHERE book_id = ?", (target_id,)).fetchone()["m"]
+                        src_photos = conn.execute("SELECT id FROM book_photos WHERE book_id = ? ORDER BY sort_order ASC", (source_id,)).fetchall()
+                        for off, sp in enumerate(src_photos, start=1):
+                            conn.execute("UPDATE book_photos SET book_id = ?, sort_order = ? WHERE id = ?", (target_id, mx + off, sp["id"]))
+                        conn.execute("UPDATE book_annotations SET book_id = ? WHERE book_id = ?", (target_id, source_id))
+                        conn.execute("DELETE FROM books WHERE id = ?", (source_id,))
+                        conn.execute("UPDATE books SET updated_at = ? WHERE id = ?", (now_iso(), target_id))
+                        recompute_automatic_pairings(conn)
+                        conn.commit()
+                    finally:
+                        conn.close()
+                add_log(f"Merged volume {source_id} into {target_id}", "info")
+                self._send_json({"ok": True, "bootstrap": self._bootstrap_payload()})
+                return
+
+            # Re-scan book's stored photos with Gemini + ISBN enrichment (preserving curator annotations!)
+            m_rescan = re.fullmatch(r"/api/books/(bk_[0-9a-f]+)/rescan", path)
+            if m_rescan:
+                bid = m_rescan.group(1)
+                with DB_LOCK:
+                    conn = get_db()
+                    try:
+                        b_row = conn.execute("SELECT * FROM books WHERE id = ?", (bid,)).fetchone()
+                        if not b_row:
+                            raise FileNotFoundError("Book not found")
+                        p_rows = conn.execute("SELECT * FROM book_photos WHERE book_id = ? ORDER BY sort_order ASC", (bid,)).fetchall()
+                    finally:
+                        conn.close()
+                jpegs = []
+                for pr in p_rows[:8]:
+                    fp = photos_dir() / pr["file_name"]
+                    if fp.exists():
+                        jpegs.append(fp.read_bytes())
+                if not jpegs:
+                    raise ValueError("No archived photos available on this book to rescan")
+                ai = analyze_book_photos_with_gemini(jpegs)
+                isbn13, isbn10 = clean_and_convert_isbns(ai.get("isbn_13", ""), ai.get("isbn_10", ""))
+                rec = enrich_bibliographic_metadata(
+                    {
+                        "title": str(ai.get("title") or b_row["title"]).strip(),
+                        "subtitle": str(ai.get("subtitle") or "").strip(),
+                        "authors": [str(a).strip() for a in (ai.get("authors") or []) if str(a).strip()][:8],
+                        "contributors": [str(c).strip() for c in (ai.get("contributors") or []) if str(c).strip()][:8],
+                        "isbn_13": isbn13 or b_row["isbn_13"],
+                        "isbn_10": isbn10 or b_row["isbn_10"],
+                        "publisher": str(ai.get("publisher") or "").strip(),
+                        "publication_year": _parse_year(ai.get("publication_year")),
+                        "edition": str(ai.get("edition") or "").strip(),
+                        "binding_format": str(ai.get("binding_format") or "").strip(),
+                        "page_count": ai.get("page_count") if isinstance(ai.get("page_count"), int) else None,
+                        "language": str(ai.get("language") or "en").strip(),
+                        "lc_classification": b_row["lc_classification"],
+                        "dewey_decimal": b_row["dewey_decimal"],
+                        "physical_condition": str(ai.get("physical_condition") or "").strip(),
+                        "condition_notes": str(ai.get("condition_notes") or "").strip(),
+                        "default_description": str(ai.get("default_description") or "").strip(),
+                        "primary_specialty": _normalize_specialty(str(ai.get("primary_specialty") or "")),
+                        "book_role": _normalize_role(str(ai.get("book_role") or "")),
+                        "plant_taxa": [str(x).strip() for x in (ai.get("plant_taxa") or []) if str(x).strip()][:8],
+                        "key_topics": [str(x).strip() for x in (ai.get("key_topics") or []) if str(x).strip()][:10],
+                        "climate_region": str(ai.get("climate_region") or "").strip(),
+                        "skill_depth": str(ai.get("skill_depth") or "").strip(),
+                        "publisher_cover_url": b_row["publisher_cover_url"],
+                        "enrichment_sources": "gemini_vision",
+                    }
+                )
+                with DB_LOCK:
+                    conn = get_db()
+                    try:
+                        conn.execute(
+                            """
+                            UPDATE books SET
+                                title=?, subtitle=?, authors_json=?, contributors_json=?, isbn_13=?, isbn_10=?,
+                                publisher=?, publication_year=?, edition=?, binding_format=?, page_count=?,
+                                language=?, lc_classification=?, dewey_decimal=?, physical_condition=?,
+                                condition_notes=?, default_description=?, primary_specialty=?, book_role=?,
+                                plant_taxa_json=?, key_topics_json=?, climate_region=?, skill_depth=?,
+                                publisher_cover_url=?, ai_model=?, enrichment_sources=?, updated_at=?
+                            WHERE id=?
+                            """,
+                            (
+                                rec["title"], rec["subtitle"], json.dumps(rec["authors"]), json.dumps(rec["contributors"]),
+                                rec["isbn_13"], rec["isbn_10"], rec["publisher"], rec["publication_year"],
+                                rec["edition"], rec["binding_format"], rec["page_count"], rec["language"],
+                                rec["lc_classification"], rec["dewey_decimal"], rec["physical_condition"],
+                                rec["condition_notes"], rec["default_description"], rec["primary_specialty"],
+                                rec["book_role"], json.dumps(rec["plant_taxa"]), json.dumps(rec["key_topics"]),
+                                rec["climate_region"], rec["skill_depth"], rec["publisher_cover_url"],
+                                str(ai.get("_model") or ""), rec["enrichment_sources"], now_iso(), bid,
+                            ),
+                        )
+                        recompute_automatic_pairings(conn)
+                        conn.commit()
+                    finally:
+                        conn.close()
+                add_log(f"Re-scanned '{rec['title']}' (annotations preserved)", "success")
+                self._send_json({"ok": True, "bootstrap": self._bootstrap_payload()})
+                return
+
+            # Add Annotation layered beneath Default Description
+            m_ann = re.fullmatch(r"/api/books/(bk_[0-9a-f]+)/annotations", path)
+            if m_ann:
+                bid = m_ann.group(1)
+                content = str(body.get("content") or "").strip()
+                if not content:
+                    raise ValueError("Annotation content cannot be empty")
+                note_type = str(body.get("note_type") or "curator_note").strip()
+                if note_type not in VALID_NOTE_TYPES:
+                    note_type = "curator_note"
+                author_label = str(body.get("author_label") or "Curator").strip()[:48] or "Curator"
+                is_pinned = 1 if body.get("is_pinned", True) else 0
+                ann_id = make_id("an")
+                ts = now_iso()
+                with DB_LOCK:
+                    conn = get_db()
+                    try:
+                        if not conn.execute("SELECT 1 FROM books WHERE id = ?", (bid,)).fetchone():
+                            raise FileNotFoundError("Book not found")
+                        conn.execute(
+                            """
+                            INSERT INTO book_annotations (id, book_id, note_type, content, author_label, is_pinned, created_at, updated_at)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (ann_id, bid, note_type, content, author_label, is_pinned, ts, ts),
+                        )
+                        conn.execute("UPDATE books SET updated_at = ? WHERE id = ?", (ts, bid))
+                        conn.commit()
+                    finally:
+                        conn.close()
+                note_edit_for_milestone_snapshot("Curator annotations milestone")
+                self._send_json({"ok": True, "annotation_id": ann_id, "bootstrap": self._bootstrap_payload()})
+                return
+
+            # Pin manual companion pairing
+            if path == "/api/pairings":
+                a_id = str(body.get("book_a_id") or "").strip()
+                b_id = str(body.get("book_b_id") or "").strip()
+                reason = str(body.get("reason") or "Curated companion pairing").strip()[:220]
+                if not a_id or not b_id or a_id == b_id:
+                    raise ValueError("Select two distinct books to pair")
+                lo, hi = sorted((a_id, b_id))
+                pid = make_id("pr")
+                ts = now_iso()
+                with DB_LOCK:
+                    conn = get_db()
+                    try:
+                        conn.execute("DELETE FROM book_pairings WHERE book_a_id = ? AND book_b_id = ?", (lo, hi))
+                        conn.execute(
+                            """
+                            INSERT INTO book_pairings (id, book_a_id, book_b_id, pairing_type, affinity_score, reason, is_manual, created_at)
+                            VALUES (?, ?, ?, 'curated_pin', 1.0, ?, 1, ?)
+                            """,
+                            (pid, lo, hi, reason, ts),
+                        )
+                        conn.commit()
+                    finally:
+                        conn.close()
+                note_edit_for_milestone_snapshot("Manual pairing checkpoint")
+                self._send_json({"ok": True, "pairing_id": pid, "bootstrap": self._bootstrap_payload()})
+                return
+
+            if path == "/api/snapshots":
+                label = str(body.get("label") or "").strip()[:120]
+                snap = SnapshotManager.create_snapshot(trigger="manual", label=label or "Manual Checkpoint")
+                self._send_json({"ok": True, "snapshot": snap, "snapshots": SnapshotManager.list_snapshots()})
+                return
+
+            m_rest = re.fullmatch(r"/api/snapshots/(snap_[0-9a-zA-Z_]+)/restore", path)
+            if m_rest:
+                res = SnapshotManager.restore_snapshot(m_rest.group(1))
+                self._send_json({"ok": True, "restore": res, "bootstrap": self._bootstrap_payload()})
+                return
+
+            self._send_json({"ok": False, "error": "Not found"}, 404)
+        except FileNotFoundError as exc:
+            self._send_json({"ok": False, "error": str(exc)}, 404)
+        except ValueError as exc:
+            self._send_json({"ok": False, "error": str(exc)}, 400)
+        except Exception as exc:
+            add_log(f"POST {path} error: {exc}", "error")
+            self._send_json({"ok": False, "error": str(exc)}, 500)
+
+    def do_PATCH(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+
+        try:
+            body = self._read_json_body()
+
+            m_bk = re.fullmatch(r"/api/books/(bk_[0-9a-f]+)", path)
+            if m_bk:
+                bid = m_bk.group(1)
+                allowed_scalar = {
+                    "title", "subtitle", "publisher", "edition", "binding_format",
+                    "language", "lc_classification", "dewey_decimal", "physical_condition",
+                    "condition_notes", "default_description", "primary_specialty", "book_role",
+                    "climate_region", "skill_depth", "custom_group", "primary_photo_id",
+                }
+                sets: list[str] = []
+                vals: list[Any] = []
+                for k in allowed_scalar:
+                    if k in body:
+                        v = str(body[k] or "").strip()
+                        if k == "primary_specialty":
+                            v = _normalize_specialty(v)
+                        elif k == "book_role":
+                            v = _normalize_role(v)
+                        sets.append(f"{k} = ?")
+                        vals.append(v)
+
+                if "isbn_13" in body or "isbn_10" in body:
+                    i13, i10 = clean_and_convert_isbns(body.get("isbn_13", ""), body.get("isbn_10", ""))
+                    if "isbn_13" in body:
+                        sets.append("isbn_13 = ?")
+                        vals.append(i13 or clean_isbn_raw(body.get("isbn_13", "")))
+                    if "isbn_10" in body:
+                        sets.append("isbn_10 = ?")
+                        vals.append(i10 or clean_isbn_raw(body.get("isbn_10", "")))
+
+                if "publication_year" in body:
+                    sets.append("publication_year = ?")
+                    vals.append(_parse_year(body["publication_year"]))
+                if "page_count" in body:
+                    pc = body["page_count"]
+                    sets.append("page_count = ?")
+                    vals.append(int(pc) if str(pc or "").strip().isdigit() else None)
+
+                for list_k, col_k in (
+                    ("authors", "authors_json"),
+                    ("contributors", "contributors_json"),
+                    ("plant_taxa", "plant_taxa_json"),
+                    ("key_topics", "key_topics_json"),
+                ):
+                    if list_k in body:
+                        raw_l = body[list_k]
+                        if isinstance(raw_l, str):
+                            arr = [x.strip() for x in raw_l.split(",") if x.strip()]
+                        elif isinstance(raw_l, list):
+                            arr = [str(x).strip() for x in raw_l if str(x).strip()]
+                        else:
+                            arr = []
+                        sets.append(f"{col_k} = ?")
+                        vals.append(json.dumps(arr))
+
+                if not sets:
+                    raise ValueError("No editable fields supplied")
+                sets.append("updated_at = ?")
+                vals.append(now_iso())
+                vals.append(bid)
+
+                with DB_LOCK:
+                    conn = get_db()
+                    try:
+                        cur = conn.execute(f"UPDATE books SET {', '.join(sets)} WHERE id = ?", vals)
+                        if cur.rowcount == 0:
+                            raise FileNotFoundError("Book not found")
+                        recompute_automatic_pairings(conn)
+                        conn.commit()
+                    finally:
+                        conn.close()
+                note_edit_for_milestone_snapshot("Metadata edit milestone")
+                self._send_json({"ok": True, "bootstrap": self._bootstrap_payload()})
+                return
+
+            m_ann = re.fullmatch(r"/api/annotations/(an_[0-9a-f]+)", path)
+            if m_ann:
+                aid = m_ann.group(1)
+                sets = []
+                vals = []
+                if "content" in body:
+                    c = str(body["content"] or "").strip()
+                    if not c:
+                        raise ValueError("Annotation content cannot be empty")
+                    sets.append("content = ?")
+                    vals.append(c)
+                if "note_type" in body:
+                    nt = str(body["note_type"] or "curator_note").strip()
+                    if nt in VALID_NOTE_TYPES:
+                        sets.append("note_type = ?")
+                        vals.append(nt)
+                if "is_pinned" in body:
+                    sets.append("is_pinned = ?")
+                    vals.append(1 if body["is_pinned"] else 0)
+                if "author_label" in body:
+                    sets.append("author_label = ?")
+                    vals.append(str(body["author_label"] or "Curator").strip()[:48] or "Curator")
+                if not sets:
+                    raise ValueError("No fields to update")
+                sets.append("updated_at = ?")
+                vals.append(now_iso())
+                vals.append(aid)
+                with DB_LOCK:
+                    conn = get_db()
+                    try:
+                        cur = conn.execute(f"UPDATE book_annotations SET {', '.join(sets)} WHERE id = ?", vals)
+                        if cur.rowcount == 0:
+                            raise FileNotFoundError("Annotation not found")
+                        conn.commit()
+                    finally:
+                        conn.close()
+                note_edit_for_milestone_snapshot("Annotation update milestone")
+                self._send_json({"ok": True, "bootstrap": self._bootstrap_payload()})
+                return
+
+            self._send_json({"ok": False, "error": "Not found"}, 404)
+        except FileNotFoundError as exc:
+            self._send_json({"ok": False, "error": str(exc)}, 404)
+        except ValueError as exc:
+            self._send_json({"ok": False, "error": str(exc)}, 400)
+        except Exception as exc:
+            add_log(f"PATCH {path} error: {exc}", "error")
+            self._send_json({"ok": False, "error": str(exc)}, 500)
+
+    def do_DELETE(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+
+        try:
+            m_bk = re.fullmatch(r"/api/books/(bk_[0-9a-f]+)", path)
+            if m_bk:
+                bid = m_bk.group(1)
+                SnapshotManager.create_snapshot(trigger="pre_delete", label=f"Pre-delete safety ({bid})")
+                with DB_LOCK:
+                    conn = get_db()
+                    try:
+                        row = conn.execute("SELECT title FROM books WHERE id = ?", (bid,)).fetchone()
+                        if not row:
+                            raise FileNotFoundError("Book not found")
+                        conn.execute("DELETE FROM books WHERE id = ?", (bid,))
+                        recompute_automatic_pairings(conn)
+                        conn.commit()
+                    finally:
+                        conn.close()
+                add_log(f"Deleted volume '{row['title']}' (pre-delete snapshot preserved)", "warn")
+                self._send_json({"ok": True, "bootstrap": self._bootstrap_payload()})
+                return
+
+            m_ann = re.fullmatch(r"/api/annotations/(an_[0-9a-f]+)", path)
+            if m_ann:
+                aid = m_ann.group(1)
+                with DB_LOCK:
+                    conn = get_db()
+                    try:
+                        cur = conn.execute("DELETE FROM book_annotations WHERE id = ?", (aid,))
+                        if cur.rowcount == 0:
+                            raise FileNotFoundError("Annotation not found")
+                        conn.commit()
+                    finally:
+                        conn.close()
+                self._send_json({"ok": True, "bootstrap": self._bootstrap_payload()})
+                return
+
+            m_pr = re.fullmatch(r"/api/pairings/(pr_[0-9a-f]+)", path)
+            if m_pr:
+                pid = m_pr.group(1)
+                with DB_LOCK:
+                    conn = get_db()
+                    try:
+                        conn.execute("DELETE FROM book_pairings WHERE id = ?", (pid,))
+                        conn.commit()
+                    finally:
+                        conn.close()
+                self._send_json({"ok": True, "bootstrap": self._bootstrap_payload()})
+                return
+
+            self._send_json({"ok": False, "error": "Not found"}, 404)
+        except FileNotFoundError as exc:
+            self._send_json({"ok": False, "error": str(exc)}, 404)
+        except Exception as exc:
+            add_log(f"DELETE {path} error: {exc}", "error")
+            self._send_json({"ok": False, "error": str(exc)}, 500)
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="Photo-Centric Book Inventory Server")
+    p.add_argument("--port", type=int, default=PORT, help="TCP listen port")
+    p.add_argument("--bind", default=BIND_HOST, help="Bind interface")
+    p.add_argument("--data-dir", default=str(DATA_DIR), help="Persistent database, photos & snapshots directory")
+    p.add_argument("--collection-name", default=COLLECTION_NAME, help="Default album/collection display name")
+    p.add_argument("--static-dir", default="", help="Optional directory to serve index.html/static assets directly")
+    return p.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> None:
+    global PORT, BIND_HOST, DATA_DIR, COLLECTION_NAME, STATIC_DIR
+    args = parse_args(argv)
+    PORT = args.port
+    BIND_HOST = args.bind
+    DATA_DIR = Path(args.data_dir).resolve()
+    COLLECTION_NAME = args.collection_name.strip() or "my-books"
+    if args.static_dir:
+        STATIC_DIR = Path(args.static_dir).resolve()
+    elif (BASE_DIR / "index.html").exists() and os.environ.get("SERVE_STATIC", "1") in ("1", "true", "True"):
+        STATIC_DIR = BASE_DIR
+
+    init_db()
+    SnapshotManager.ensure_baseline()
+
+    t = threading.Thread(target=_background_poller_loop, name="gphotos-poller", daemon=True)
+    t.start()
+
+    srv = ThreadingHTTPServer((BIND_HOST, PORT), CatalogHandler)
+    add_log(
+        f"Photo Book Inventory Server listening on http://{BIND_HOST}:{PORT} (collection={COLLECTION_NAME}, data={DATA_DIR})",
+        "success",
+    )
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+
+
+if __name__ == "__main__":
+    main()

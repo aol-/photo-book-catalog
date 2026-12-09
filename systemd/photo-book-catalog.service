@@ -1,0 +1,15 @@
+[Unit]
+Description=Photo Book Catalog — Photo-Centric Book Inventory & Google Photos Sync
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/photo-book-catalog
+ExecStart=/usr/bin/python3 %h/photo-book-catalog/photo_book_catalog.py --static-dir %h/photo-book-catalog
+Restart=always
+RestartSec=3
+LimitNOFILE=65536
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=default.target

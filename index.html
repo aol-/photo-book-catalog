@@ -1,0 +1,1998 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Photo Book Catalog // AI Vision & ISBN Library Vault</title>
+  <meta name="robots" content="noindex, nofollow, noarchive">
+  <meta name="theme-color" content="#050b09">
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png">
+  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,600;0,700;1,600&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <style>
+    :root {
+      --bg: #040a08;
+      --bg-grad:
+        radial-gradient(ellipse 72% 46% at 12% 0%, rgba(16, 185, 129, 0.14), transparent 55%),
+        radial-gradient(ellipse 68% 45% at 88% 8%, rgba(245, 158, 11, 0.10), transparent 55%),
+        radial-gradient(ellipse 60% 45% at 50% 100%, rgba(34, 211, 238, 0.07), transparent 50%);
+      --panel: rgba(9, 20, 16, 0.88);
+      --panel-soft: rgba(13, 28, 23, 0.72);
+      --panel-elev: rgba(18, 38, 31, 0.88);
+      --input-bg: rgba(5, 12, 10, 0.92);
+      --border: rgba(52, 211, 153, 0.22);
+      --border-strong: rgba(52, 211, 153, 0.48);
+      --text: #ecf8f2;
+      --text-soft: #b2cec0;
+      --muted: #6e9482;
+      --emerald: #34d399;
+      --emerald-dim: rgba(52, 211, 153, 0.13);
+      --gold: #fbbf24;
+      --gold-dim: rgba(251, 191, 36, 0.13);
+      --cyan: #22d3ee;
+      --cyan-dim: rgba(34, 211, 238, 0.12);
+      --rose: #fb7185;
+      --rose-dim: rgba(251, 113, 133, 0.13);
+      --shelf-wood: linear-gradient(180deg, #2d2116 0%, #1d140c 60%, #110c07 100%);
+      --shelf-edge: rgba(251, 191, 36, 0.28);
+      --shadow: 0 12px 32px rgba(0, 0, 0, 0.48);
+      --font-serif: 'Cormorant Garamond', Georgia, serif;
+      --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+      --font-mono: 'JetBrains Mono', ui-monospace, monospace;
+    }
+
+    html[data-theme="parchment"] {
+      --bg: #f4efe4;
+      --bg-grad:
+        radial-gradient(ellipse 80% 50% at 15% 0%, rgba(16, 120, 80, 0.09), transparent 58%),
+        radial-gradient(ellipse 75% 45% at 88% 8%, rgba(180, 120, 24, 0.10), transparent 55%);
+      --panel: rgba(252, 249, 242, 0.94);
+      --panel-soft: rgba(246, 241, 230, 0.88);
+      --panel-elev: #ffffff;
+      --input-bg: #ffffff;
+      --border: rgba(24, 78, 56, 0.18);
+      --border-strong: rgba(24, 78, 56, 0.44);
+      --text: #152820;
+      --text-soft: #3a5448;
+      --muted: #667d72;
+      --emerald: #0f7a53;
+      --emerald-dim: rgba(15, 122, 83, 0.10);
+      --gold: #9a6700;
+      --gold-dim: rgba(180, 120, 10, 0.12);
+      --cyan: #0e7490;
+      --cyan-dim: rgba(14, 116, 144, 0.10);
+      --rose: #be123c;
+      --rose-dim: rgba(190, 18, 60, 0.10);
+      --shelf-wood: linear-gradient(180deg, #9a744e 0%, #7a5837 65%, #5b3f24 100%);
+      --shelf-edge: rgba(91, 63, 36, 0.45);
+      --shadow: 0 10px 26px rgba(28, 44, 36, 0.10);
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background-color: var(--bg);
+      background-image: var(--bg-grad);
+      background-attachment: fixed;
+      color: var(--text);
+      font-family: var(--font-sans);
+      min-height: 100vh;
+      padding: 18px 16px 76px;
+      line-height: 1.5;
+    }
+    .mono { font-family: var(--font-mono); }
+    .serif { font-family: var(--font-serif); }
+    .wrap { max-width: 1380px; margin: 0 auto; }
+
+    /* Top HUD */
+    .hud {
+      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px;
+      padding: 11px 16px; border: 1px solid var(--border); border-radius: 10px;
+      background: var(--panel); backdrop-filter: blur(14px); box-shadow: var(--shadow);
+      margin-bottom: 14px;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .brand-logo { width: 26px; height: 26px; border-radius: 6px; }
+    .brand-title { font-family: var(--font-mono); font-weight: 700; font-size: 0.84rem; letter-spacing: 0.04em; color: var(--text); }
+    .brand-sub { color: var(--muted); font-family: var(--font-mono); font-size: 0.72rem; }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--emerald); box-shadow: 0 0 10px var(--emerald); display: inline-block; }
+    .dot.warn { background: var(--gold); box-shadow: 0 0 10px var(--gold); }
+    .hud-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+    .pill {
+      display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px;
+      border: 1px solid var(--border); background: var(--panel-soft); color: var(--text-soft);
+      font-family: var(--font-mono); font-size: 0.69rem; font-weight: 600; white-space: nowrap;
+    }
+    .pill.ok { color: var(--emerald); border-color: var(--border-strong); background: var(--emerald-dim); }
+    .pill.gold { color: var(--gold); border-color: rgba(251, 191, 36, 0.40); background: var(--gold-dim); }
+    .pill.cyan { color: var(--cyan); border-color: rgba(34, 211, 238, 0.36); background: var(--cyan-dim); }
+    .pill.rose { color: var(--rose); border-color: rgba(251, 113, 133, 0.36); background: var(--rose-dim); }
+
+    /* Buttons */
+    .btn {
+      font-family: var(--font-mono); font-size: 0.72rem; font-weight: 600; cursor: pointer;
+      padding: 7px 12px; border-radius: 7px; border: 1px solid var(--border);
+      background: var(--panel-soft); color: var(--text); transition: all 0.15s ease;
+      display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+      text-decoration: none; white-space: nowrap;
+    }
+    .btn:hover:not(:disabled) { border-color: var(--emerald); color: var(--emerald); transform: translateY(-1px); }
+    .btn:disabled { opacity: 0.5; cursor: not-allowed; transform: none; }
+    .btn-primary {
+      background: var(--emerald-dim); border-color: var(--border-strong); color: var(--emerald);
+    }
+    .btn-primary:hover:not(:disabled) { background: rgba(52, 211, 153, 0.24); }
+    .btn-gold { background: var(--gold-dim); border-color: rgba(251, 191, 36, 0.45); color: var(--gold); }
+    .btn-gold:hover:not(:disabled) { background: rgba(251, 191, 36, 0.24); border-color: var(--gold); color: var(--gold); }
+    .btn-cyan { background: var(--cyan-dim); border-color: rgba(34, 211, 238, 0.42); color: var(--cyan); }
+    .btn-rose { background: var(--rose-dim); border-color: rgba(251, 113, 133, 0.42); color: var(--rose); }
+    .btn-rose:hover:not(:disabled) { border-color: var(--rose); color: var(--rose); background: rgba(251, 113, 133, 0.22); }
+    .btn-sm { padding: 4px 9px; font-size: 0.68rem; }
+
+    /* Album Connect Drawer */
+    .album-bar {
+      border: 1px solid var(--border-strong); border-radius: 10px;
+      background: linear-gradient(135deg, var(--panel), var(--panel-soft));
+      padding: 14px 16px; margin-bottom: 14px; box-shadow: var(--shadow);
+    }
+    .album-bar.hidden { display: none; }
+    .album-bar-top { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 10px; }
+    .album-bar h3 { font-family: var(--font-mono); font-size: 0.80rem; color: var(--emerald); letter-spacing: 0.04em; }
+    .album-form { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    .album-form input { flex: 1; min-width: 260px; }
+    .album-help { font-size: 0.76rem; color: var(--text-soft); margin-top: 8px; }
+    .log-strip {
+      margin-top: 10px; padding: 8px 10px; border-radius: 7px; border: 1px solid var(--border);
+      background: var(--input-bg); font-family: var(--font-mono); font-size: 0.68rem;
+      color: var(--muted); max-height: 110px; overflow-y: auto;
+    }
+    .log-strip div { padding: 1px 0; }
+    .log-strip .ok { color: var(--emerald); }
+    .log-strip .warn { color: var(--gold); }
+    .log-strip .err { color: var(--rose); }
+
+    /* Inputs */
+    input[type="text"], input[type="url"], input[type="number"], input[type="search"], select, textarea {
+      background: var(--input-bg); color: var(--text); border: 1px solid var(--border);
+      border-radius: 7px; padding: 8px 11px; font-family: var(--font-sans); font-size: 0.82rem;
+      outline: none; transition: border-color 0.15s;
+    }
+    input:focus, select:focus, textarea:focus { border-color: var(--emerald); }
+    textarea { width: 100%; resize: vertical; min-height: 74px; line-height: 1.5; }
+    label.field-lbl {
+      display: block; font-family: var(--font-mono); font-size: 0.66rem; text-transform: uppercase;
+      letter-spacing: 0.05em; color: var(--muted); margin-bottom: 4px;
+    }
+
+    /* TOP VISUAL STYLE SWITCHER BAR */
+    .style-bar {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+      padding: 10px 14px; border: 1px solid var(--border); border-radius: 10px;
+      background: var(--panel); margin-bottom: 14px; box-shadow: var(--shadow);
+    }
+    .style-tabs { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+    .style-label {
+      font-family: var(--font-mono); font-size: 0.67rem; color: var(--muted);
+      letter-spacing: 0.08em; text-transform: uppercase; margin-right: 4px;
+    }
+    .style-tab {
+      font-family: var(--font-mono); font-size: 0.72rem; font-weight: 600; cursor: pointer;
+      padding: 7px 12px; border-radius: 7px; border: 1px solid transparent;
+      background: transparent; color: var(--text-soft); transition: all 0.15s;
+      display: inline-flex; align-items: center; gap: 6px;
+    }
+    .style-tab:hover { background: var(--panel-soft); color: var(--text); border-color: var(--border); }
+    .style-tab.active {
+      background: var(--emerald-dim); color: var(--emerald); border-color: var(--border-strong);
+      box-shadow: 0 0 14px rgba(52, 211, 153, 0.15);
+    }
+    .style-tab .idx { opacity: 0.65; font-size: 0.65rem; }
+
+    /* Graphical Stats Dashboard */
+    .stats-panel {
+      border: 1px solid var(--border); border-radius: 10px; background: var(--panel);
+      padding: 16px; margin-bottom: 14px; box-shadow: var(--shadow);
+    }
+    .stats-panel.collapsed { display: none; }
+    .kpi-grid {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: 10px; margin-bottom: 16px;
+    }
+    .kpi-card {
+      border: 1px solid var(--border); border-radius: 8px; background: var(--panel-soft);
+      padding: 11px 13px;
+    }
+    .kpi-k { font-family: var(--font-mono); font-size: 0.64rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+    .kpi-v { font-family: var(--font-mono); font-size: 1.32rem; font-weight: 700; color: var(--text); margin-top: 3px; }
+    .kpi-v.emerald { color: var(--emerald); }
+    .kpi-v.gold { color: var(--gold); }
+    .kpi-v.cyan { color: var(--cyan); }
+    .kpi-sub { font-size: 0.70rem; color: var(--muted); margin-top: 2px; }
+
+    .charts-grid {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 14px;
+    }
+    .chart-card {
+      border: 1px solid var(--border); border-radius: 8px; background: var(--panel-soft);
+      padding: 13px 14px; display: flex; flex-direction: column; gap: 8px;
+    }
+    .chart-title {
+      font-family: var(--font-mono); font-size: 0.70rem; font-weight: 700;
+      letter-spacing: 0.05em; color: var(--emerald); text-transform: uppercase;
+      display: flex; justify-content: space-between; align-items: center;
+    }
+    .chart-hint { font-size: 0.64rem; color: var(--muted); font-weight: 400; text-transform: none; }
+    .bar-row { display: grid; grid-template-columns: 140px 1fr 30px; align-items: center; gap: 8px; cursor: pointer; padding: 3px 4px; border-radius: 5px; }
+    .bar-row:hover { background: var(--emerald-dim); }
+    .bar-lbl { font-size: 0.73rem; color: var(--text-soft); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .bar-track { height: 10px; border-radius: 999px; background: rgba(128, 160, 145, 0.16); overflow: hidden; }
+    .bar-fill { height: 100%; border-radius: 999px; background: linear-gradient(90deg, var(--emerald), var(--cyan)); transition: width 0.3s ease; }
+    .bar-val { font-family: var(--font-mono); font-size: 0.72rem; font-weight: 700; color: var(--text); text-align: right; }
+
+    .donut-wrap { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+    .donut-legend { display: flex; flex-direction: column; gap: 5px; flex: 1; min-width: 140px; }
+    .legend-item { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 0.72rem; cursor: pointer; padding: 2px 5px; border-radius: 4px; }
+    .legend-item:hover { background: var(--emerald-dim); }
+    .legend-dot { width: 9px; height: 9px; border-radius: 50%; flex-shrink: 0; }
+    .legend-name { color: var(--text-soft); flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+    /* Filter Ribbon */
+    .filter-ribbon {
+      display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+      margin-bottom: 16px;
+    }
+    .filter-ribbon input[type="search"] { flex: 1; min-width: 220px; }
+    .filter-ribbon select { min-width: 160px; font-size: 0.78rem; }
+    .chip-toggle {
+      font-family: var(--font-mono); font-size: 0.70rem; font-weight: 600; cursor: pointer;
+      padding: 7px 11px; border-radius: 7px; border: 1px solid var(--border);
+      background: var(--panel-soft); color: var(--text-soft);
+    }
+    .chip-toggle.active { border-color: var(--gold); color: var(--gold); background: var(--gold-dim); }
+    .result-count { font-family: var(--font-mono); font-size: 0.72rem; color: var(--muted); margin-left: auto; }
+
+    /* Empty Vault Onboarding Card */
+    .empty-vault {
+      border: 1px dashed var(--border-strong); border-radius: 12px; background: var(--panel);
+      padding: 42px 24px; text-align: center; max-width: 740px; margin: 26px auto;
+      box-shadow: var(--shadow);
+    }
+    .empty-vault h2 { font-family: var(--font-serif); font-size: 2rem; font-weight: 700; color: var(--text); margin-bottom: 10px; }
+    .empty-vault p { color: var(--text-soft); font-size: 0.90rem; max-width: 560px; margin: 0 auto 20px; }
+    .empty-steps {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+      gap: 12px; text-align: left; margin: 22px 0;
+    }
+    .empty-step {
+      border: 1px solid var(--border); border-radius: 9px; background: var(--panel-soft); padding: 13px;
+    }
+    .empty-step .step-n { font-family: var(--font-mono); font-size: 0.68rem; color: var(--emerald); font-weight: 700; margin-bottom: 4px; }
+    .empty-step h4 { font-size: 0.85rem; margin-bottom: 4px; color: var(--text); }
+    .empty-step p { font-size: 0.75rem; margin: 0; color: var(--muted); }
+
+    /* VIEW 01: PHOTO GALLERY */
+    .gallery-grid {
+      display: grid; grid-template-columns: repeat(auto-fill, minmax(238px, 1fr)); gap: 16px;
+    }
+    .book-card {
+      border: 1px solid var(--border); border-radius: 11px; background: var(--panel);
+      overflow: hidden; display: flex; flex-direction: column; cursor: pointer;
+      transition: transform 0.16s ease, border-color 0.16s ease, box-shadow 0.16s ease;
+      box-shadow: var(--shadow);
+    }
+    .book-card:hover { transform: translateY(-3px); border-color: var(--emerald); }
+    .cover-stage {
+      position: relative; aspect-ratio: 3 / 4; background: var(--input-bg);
+      overflow: hidden; display: flex; align-items: center; justify-content: center;
+    }
+    .cover-stage img { width: 100%; height: 100%; object-fit: cover; transition: transform 0.25s ease; }
+    .book-card:hover .cover-stage img { transform: scale(1.03); }
+    .cover-placeholder {
+      padding: 18px; text-align: center; font-family: var(--font-serif); font-size: 1.25rem;
+      color: var(--text-soft); display: flex; flex-direction: column; gap: 8px; align-items: center;
+    }
+    .cover-badges {
+      position: absolute; top: 8px; left: 8px; right: 8px;
+      display: flex; justify-content: space-between; align-items: flex-start; gap: 6px; pointer-events: none;
+    }
+    .badge-float {
+      font-family: var(--font-mono); font-size: 0.62rem; font-weight: 700;
+      padding: 3px 7px; border-radius: 5px; background: rgba(4, 10, 8, 0.84);
+      color: #ecf8f2; border: 1px solid rgba(255, 255, 255, 0.16); backdrop-filter: blur(6px);
+    }
+    .badge-float.ann { color: #fde68a; border-color: rgba(251, 191, 36, 0.55); }
+    .mini-strip {
+      position: absolute; bottom: 8px; left: 8px; display: flex; gap: 4px;
+    }
+    .mini-strip img {
+      width: 30px; height: 38px; object-fit: cover; border-radius: 4px;
+      border: 1px solid rgba(255, 255, 255, 0.5); box-shadow: 0 2px 6px rgba(0, 0, 0, 0.5);
+    }
+    .card-content { padding: 13px 14px; display: flex; flex-direction: column; gap: 6px; flex: 1; }
+    .card-spec { font-family: var(--font-mono); font-size: 0.64rem; font-weight: 700; color: var(--emerald); text-transform: uppercase; letter-spacing: 0.04em; }
+    .card-title { font-family: var(--font-serif); font-size: 1.18rem; font-weight: 700; line-height: 1.2; color: var(--text); }
+    .card-author { font-size: 0.78rem; color: var(--text-soft); }
+    .card-meta { font-family: var(--font-mono); font-size: 0.66rem; color: var(--muted); }
+    .card-ann-preview {
+      margin-top: 4px; padding: 6px 8px; border-left: 2px solid var(--gold);
+      background: var(--gold-dim); border-radius: 0 5px 5px 0;
+      font-size: 0.72rem; color: var(--text); line-height: 1.38;
+      display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+    }
+    .card-foot {
+      margin-top: auto; padding-top: 8px; border-top: 1px solid var(--border);
+      display: flex; justify-content: space-between; align-items: center; gap: 6px;
+    }
+
+    /* VIEW 02: BOTANICAL SHELF */
+    .shelf-section { margin-bottom: 28px; }
+    .shelf-head {
+      display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 8px;
+      margin-bottom: 10px;
+    }
+    .shelf-head h3 { font-family: var(--font-serif); font-size: 1.45rem; font-weight: 700; color: var(--text); }
+    .shelf-row {
+      display: flex; gap: 14px; overflow-x: auto; padding: 14px 16px 0;
+      background: var(--panel-soft); border: 1px solid var(--border); border-bottom: none;
+      border-radius: 10px 10px 0 0; align-items: flex-end; min-height: 230px;
+    }
+    .shelf-plank {
+      height: 18px; background: var(--shelf-wood); border: 1px solid var(--shelf-edge);
+      border-radius: 0 0 8px 8px; box-shadow: 0 10px 22px rgba(0, 0, 0, 0.35);
+    }
+    .shelf-book {
+      width: 122px; flex-shrink: 0; cursor: pointer; transition: transform 0.18s ease;
+      display: flex; flex-direction: column; align-items: stretch;
+    }
+    .shelf-book:hover { transform: translateY(-10px); }
+    .shelf-cover {
+      height: 172px; border-radius: 4px 6px 2px 2px; overflow: hidden; position: relative;
+      border: 1px solid rgba(255, 255, 255, 0.18); box-shadow: -5px 4px 14px rgba(0, 0, 0, 0.48);
+      background: var(--panel-elev); display: flex; align-items: center; justify-content: center;
+    }
+    .shelf-cover img { width: 100%; height: 100%; object-fit: cover; }
+    .shelf-spine-bar {
+      position: absolute; left: 0; top: 0; bottom: 0; width: 7px;
+      background: linear-gradient(90deg, rgba(0,0,0,0.45), rgba(255,255,255,0.12), rgba(0,0,0,0.2));
+    }
+    .shelf-caption {
+      background: var(--panel); border: 1px solid var(--border); border-top: none;
+      padding: 5px 6px; font-size: 0.68rem; font-weight: 600; color: var(--text);
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-align: center;
+    }
+
+    /* VIEW 03: GROUPINGS & PAIRINGS */
+    .lens-bar {
+      display: flex; flex-wrap: wrap; gap: 7px; margin-bottom: 16px; align-items: center;
+    }
+    .lens-btn {
+      font-family: var(--font-mono); font-size: 0.70rem; font-weight: 600; cursor: pointer;
+      padding: 6px 12px; border-radius: 999px; border: 1px solid var(--border);
+      background: var(--panel-soft); color: var(--text-soft);
+    }
+    .lens-btn.active { border-color: var(--gold); color: var(--gold); background: var(--gold-dim); }
+    .pairings-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(430px, 1fr)); gap: 14px; }
+    .pair-card {
+      border: 1px solid var(--border); border-radius: 11px; background: var(--panel);
+      padding: 14px; box-shadow: var(--shadow); display: flex; flex-direction: column; gap: 10px;
+    }
+    .pair-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .pair-body {
+      display: grid; grid-template-columns: 1fr auto 1fr; gap: 10px; align-items: center;
+    }
+    .pair-mini {
+      display: flex; gap: 10px; align-items: center; padding: 8px; border-radius: 8px;
+      border: 1px solid var(--border); background: var(--panel-soft); cursor: pointer;
+    }
+    .pair-mini:hover { border-color: var(--emerald); }
+    .pair-mini img, .pair-mini .ph {
+      width: 48px; height: 66px; object-fit: cover; border-radius: 4px; flex-shrink: 0;
+      background: var(--input-bg); border: 1px solid var(--border);
+    }
+    .pair-mini-title { font-family: var(--font-serif); font-weight: 700; font-size: 0.98rem; line-height: 1.2; color: var(--text); }
+    .pair-mini-meta { font-size: 0.70rem; color: var(--muted); margin-top: 2px; }
+    .pair-bridge {
+      font-family: var(--font-mono); font-size: 0.68rem; font-weight: 700; color: var(--gold);
+      padding: 4px 8px; border-radius: 999px; background: var(--gold-dim); border: 1px solid rgba(251, 191, 36, 0.38);
+      text-align: center;
+    }
+    .pair-reason { font-size: 0.76rem; color: var(--text-soft); border-top: 1px solid var(--border); padding-top: 8px; }
+
+    .cluster-card {
+      border: 1px solid var(--border); border-radius: 10px; background: var(--panel);
+      padding: 15px; margin-bottom: 14px; box-shadow: var(--shadow);
+    }
+    .cluster-hdr { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; gap: 10px; }
+    .cluster-hdr h3 { font-family: var(--font-serif); font-size: 1.35rem; color: var(--text); }
+    .cluster-strip { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 10px; }
+
+    /* VIEW 04: ARCHIVAL LEDGER TABLE */
+    .ledger-wrap {
+      border: 1px solid var(--border); border-radius: 10px; background: var(--panel);
+      overflow-x: auto; box-shadow: var(--shadow);
+    }
+    table.ledger { width: 100%; border-collapse: collapse; font-size: 0.78rem; }
+    table.ledger th {
+      text-align: left; padding: 10px 11px; font-family: var(--font-mono); font-size: 0.67rem;
+      text-transform: uppercase; letter-spacing: 0.05em; color: var(--emerald);
+      border-bottom: 1px solid var(--border-strong); background: var(--panel-soft); white-space: nowrap;
+    }
+    table.ledger td {
+      padding: 9px 11px; border-bottom: 1px solid var(--border); vertical-align: middle; color: var(--text-soft);
+    }
+    table.ledger tr:hover td { background: var(--emerald-dim); }
+    table.ledger .t-thumb { width: 34px; height: 46px; object-fit: cover; border-radius: 4px; border: 1px solid var(--border); cursor: pointer; }
+    table.ledger .t-title { font-weight: 600; color: var(--text); cursor: pointer; }
+    table.ledger .t-title:hover { color: var(--emerald); text-decoration: underline; }
+
+    /* VIEW 05: CURATOR DOSSIER CARDS */
+    .dossier-list { display: flex; flex-direction: column; gap: 16px; }
+    .dossier-card {
+      border: 1px solid var(--border); border-radius: 11px; background: var(--panel);
+      padding: 18px; display: grid; grid-template-columns: 240px 1fr; gap: 20px;
+      box-shadow: var(--shadow);
+    }
+    @media (max-width: 780px) { .dossier-card { grid-template-columns: 1fr; } .pairings-grid { grid-template-columns: 1fr; } .pair-body { grid-template-columns: 1fr; } }
+    .dossier-media { display: flex; flex-direction: column; gap: 8px; }
+    .dossier-hero { width: 100%; aspect-ratio: 3/4; object-fit: cover; border-radius: 8px; border: 1px solid var(--border); cursor: zoom-in; background: var(--input-bg); }
+    .dossier-thumbs { display: flex; gap: 6px; overflow-x: auto; }
+    .dossier-thumbs img { width: 52px; height: 66px; object-fit: cover; border-radius: 5px; border: 1px solid var(--border); cursor: pointer; }
+    .dossier-title { font-family: var(--font-serif); font-size: 1.65rem; font-weight: 700; line-height: 1.15; color: var(--text); }
+    .dossier-sub { font-size: 0.92rem; color: var(--text-soft); font-style: italic; margin-top: 2px; }
+    .dossier-pills { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0; }
+    .dossier-desc { font-size: 0.86rem; color: var(--text-soft); margin: 10px 0; line-height: 1.6; }
+    .ann-box {
+      border: 1px solid rgba(251, 191, 36, 0.38); border-radius: 8px; background: var(--gold-dim);
+      padding: 11px 13px; margin-top: 10px;
+    }
+    .ann-box-title { font-family: var(--font-mono); font-size: 0.67rem; font-weight: 700; color: var(--gold); letter-spacing: 0.06em; margin-bottom: 6px; }
+    .ann-entry { padding: 6px 0; border-bottom: 1px dashed rgba(251, 191, 36, 0.25); font-size: 0.82rem; color: var(--text); }
+    .ann-entry:last-child { border-bottom: none; padding-bottom: 0; }
+    .ann-entry-meta { font-family: var(--font-mono); font-size: 0.64rem; color: var(--gold); margin-bottom: 2px; display: flex; justify-content: space-between; gap: 8px; }
+
+    /* Modals */
+    .modal-backdrop {
+      position: fixed; inset: 0; background: rgba(2, 6, 5, 0.78); backdrop-filter: blur(6px);
+      display: none; align-items: center; justify-content: center; z-index: 900; padding: 16px;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal {
+      width: 100%; max-width: 960px; max-height: 92vh; overflow-y: auto;
+      border: 1px solid var(--border-strong); border-radius: 12px; background: var(--panel-elev);
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65); padding: 20px;
+    }
+    .modal.narrow { max-width: 620px; }
+    .modal-hdr {
+      display: flex; justify-content: space-between; align-items: center; gap: 12px;
+      padding-bottom: 12px; border-bottom: 1px solid var(--border); margin-bottom: 16px;
+    }
+    .modal-hdr h2 { font-family: var(--font-mono); font-size: 0.92rem; color: var(--emerald); letter-spacing: 0.04em; }
+    .detail-grid { display: grid; grid-template-columns: 280px 1fr; gap: 20px; }
+    @media (max-width: 780px) { .detail-grid { grid-template-columns: 1fr; } }
+    .form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 10px; margin-bottom: 10px; }
+    .form-grid input, .form-grid select { width: 100%; }
+
+    .dropzone {
+      border: 2px dashed var(--border-strong); border-radius: 10px; padding: 28px 18px;
+      text-align: center; background: var(--panel-soft); cursor: pointer; transition: all 0.15s;
+    }
+    .dropzone:hover, .dropzone.dragover { background: var(--emerald-dim); border-color: var(--emerald); }
+    .upload-previews { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+    .upload-previews img { width: 72px; height: 92px; object-fit: cover; border-radius: 6px; border: 1px solid var(--border); }
+
+    .snap-item {
+      border: 1px solid var(--border); border-radius: 9px; background: var(--panel-soft);
+      padding: 12px 14px; margin-bottom: 10px;
+    }
+    .snap-top { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 6px; }
+    .diff-box {
+      margin-top: 10px; padding: 10px 12px; border-radius: 7px; border: 1px solid var(--border-strong);
+      background: var(--input-bg); font-family: var(--font-mono); font-size: 0.72rem;
+    }
+    .export-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; margin-top: 14px; }
+    .export-card {
+      border: 1px solid var(--border); border-radius: 9px; background: var(--panel-soft);
+      padding: 14px; display: flex; flex-direction: column; gap: 8px;
+    }
+    .export-card h4 { font-family: var(--font-mono); font-size: 0.80rem; color: var(--text); }
+    .export-card p { font-size: 0.76rem; color: var(--muted); flex: 1; }
+
+    /* Lightbox */
+    .lightbox {
+      position: fixed; inset: 0; background: rgba(0, 0, 0, 0.92); z-index: 1100;
+      display: none; align-items: center; justify-content: center; padding: 20px; cursor: zoom-out;
+    }
+    .lightbox.open { display: flex; }
+    .lightbox img { max-width: 95vw; max-height: 92vh; border-radius: 8px; box-shadow: 0 20px 60px rgba(0,0,0,0.8); }
+
+    /* Toast */
+    .toast {
+      position: fixed; bottom: 20px; right: 20px; z-index: 1200;
+      padding: 10px 16px; border-radius: 8px; border: 1px solid var(--border-strong);
+      background: var(--panel-elev); color: var(--text); font-family: var(--font-mono); font-size: 0.75rem;
+      box-shadow: var(--shadow); opacity: 0; transform: translateY(10px); transition: all 0.2s ease; pointer-events: none;
+    }
+    .toast.show { opacity: 1; transform: translateY(0); }
+    .toast.err { border-color: var(--rose); color: var(--rose); }
+    .toast.ok { border-color: var(--emerald); color: var(--emerald); }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <!-- Top HUD -->
+    <header class="hud">
+      <div class="brand">
+        <img src="/favicon.svg" alt="" class="brand-logo">
+        <span id="statusDot" class="dot"></span>
+        <div>
+          <div class="brand-title" id="brandTitle">PHOTO BOOK CATALOG // LIBRARY VAULT</div>
+          <div class="brand-sub">SELF-HOSTED AI VISION &amp; ISBN INVENTORY</div>
+        </div>
+        <span class="pill ok">LOCAL VAULT</span>
+      </div>
+      <div class="hud-right">
+        <span id="albumPill" class="pill">ALBUM: SYNC</span>
+        <button class="btn btn-sm" id="btnAlbumSettings" title="Configure Google Photos shared album link">&#9881; ALBUM</button>
+        <button class="btn btn-primary btn-sm" id="btnSyncNow" title="Poll Google Photos shared album immediately">&#8635; SYNC</button>
+        <button class="btn btn-primary" id="btnAddBooks">+ ADD / UPLOAD</button>
+        <button class="btn btn-gold" id="btnSnapshots">SNAPSHOTS (<span id="snapCount">0</span>)</button>
+        <button class="btn btn-cyan" id="btnExport">EXPORT &#9662;</button>
+        <button class="btn btn-sm" id="btnToggleStats" title="Toggle Graphical Statistics Dashboard">STATS</button>
+        <button class="btn btn-sm" id="btnTheme" title="Switch Obsidian Dark / Herbarium Parchment theme">&#9788; THEME</button>
+      </div>
+    </header>
+
+    <!-- Google Photos Shared Album Connector & Live Telemetry Bar -->
+    <section id="albumBar" class="album-bar hidden">
+      <div class="album-bar-top">
+        <h3>&#128247; GOOGLE PHOTOS ALBUM SYNC &mdash; <span id="albumBarName">my-books</span></h3>
+        <div style="display:flex;gap:8px;align-items:center;">
+          <span id="albumBarMeta" class="mono" style="font-size:0.70rem;color:var(--muted);"></span>
+          <button class="btn btn-sm" id="btnCloseAlbumBar">HIDE</button>
+        </div>
+      </div>
+      <div class="album-form">
+        <input type="url" id="albumUrlInput" placeholder="Paste Google Photos shared album link (https://photos.app.goo.gl/...)">
+        <button class="btn btn-primary" id="btnSaveAlbumUrl">CONNECT &amp; AUTO-SYNC</button>
+      </div>
+      <div class="album-help">
+        In Google Photos, open your book photos album &rarr; click <strong>Share &rarr; Create link</strong> &rarr; paste the <code>https://photos.app.goo.gl/...</code> URL above. Once connected, new book cover/ISBN photos dropped into that album are archived locally, segmented by physical book, scanned via Gemini Vision + Open Library/Google Books, grouped, and snapshotted automatically every 90s.
+      </div>
+      <div id="albumLogs" class="log-strip"></div>
+    </section>
+
+    <!-- TOP VISUAL STYLES BAR -->
+    <nav class="style-bar" aria-label="Library Visual Styles">
+      <div class="style-tabs" id="styleTabs">
+        <span class="style-label">VISUAL STYLE:</span>
+        <button class="style-tab active" data-view="gallery"><span class="idx">01</span> PHOTO GALLERY</button>
+        <button class="style-tab" data-view="shelf"><span class="idx">02</span> BOTANICAL SHELF</button>
+        <button class="style-tab" data-view="groupings"><span class="idx">03</span> GROUPINGS &amp; PAIRINGS</button>
+        <button class="style-tab" data-view="ledger"><span class="idx">04</span> ARCHIVAL LEDGER</button>
+        <button class="style-tab" data-view="dossier"><span class="idx">05</span> CURATOR DOSSIER</button>
+      </div>
+      <div class="mono" style="font-size:0.70rem;color:var(--muted);" id="hudSummaryLine">0 VOLUMES &bull; 0 PHOTOS &bull; 0 PAIRINGS</div>
+    </nav>
+
+    <!-- GRAPHICAL INVENTORY STATISTICS PANEL -->
+    <section id="statsPanel" class="stats-panel">
+      <div class="kpi-grid" id="kpiGrid"></div>
+      <div class="charts-grid" id="chartsGrid"></div>
+    </section>
+
+    <!-- Search & Filter Ribbon -->
+    <section class="filter-ribbon">
+      <input type="search" id="searchInput" placeholder="Search title, author, ISBN, plant taxa, topics, descriptions, or annotations...">
+      <select id="filterSpecialty"><option value="">All Specialties</option></select>
+      <select id="filterRole"><option value="">All Book Roles</option></select>
+      <button class="chip-toggle" id="filterAnnotated">&#9998; Annotated Only</button>
+      <select id="sortOrder">
+        <option value="newest">Sort: Newest Cataloged</option>
+        <option value="title">Sort: Title (A-Z)</option>
+        <option value="author">Sort: Author (A-Z)</option>
+        <option value="year_desc">Sort: Year (Newest)</option>
+        <option value="year_asc">Sort: Year (Classic First)</option>
+        <option value="paired">Sort: Most Paired</option>
+      </select>
+      <button class="btn btn-sm" id="btnClearFilters" style="display:none;">CLEAR</button>
+      <span class="result-count" id="resultCount"></span>
+    </section>
+
+    <!-- Main Library Viewport -->
+    <main id="libraryViewport"></main>
+  </div>
+
+  <!-- Book Detail, Multi-Photo, Annotation & Pairing Modal -->
+  <div class="modal-backdrop" id="bookModal">
+    <div class="modal">
+      <div class="modal-hdr">
+        <h2 id="bookModalHeading">VOLUME RECORD</h2>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button class="btn btn-sm" id="btnRescanBook">&#8635; RE-SCAN AI</button>
+          <button class="btn btn-rose btn-sm" id="btnDeleteBook">DELETE</button>
+          <button class="btn btn-sm" onclick="closeModal('bookModal')">CLOSE &#10005;</button>
+        </div>
+      </div>
+      <div id="bookModalBody"></div>
+    </div>
+  </div>
+
+  <!-- Add / Upload Photos & ISBN Modal -->
+  <div class="modal-backdrop" id="addModal">
+    <div class="modal narrow">
+      <div class="modal-hdr">
+        <h2>+ CATALOG BOOKS (PHOTO CAPTURE OR ISBN)</h2>
+        <button class="btn btn-sm" onclick="closeModal('addModal')">CLOSE &#10005;</button>
+      </div>
+      <div class="lens-bar" style="margin-bottom:14px;">
+        <button class="lens-btn active" id="tabUploadPhoto" onclick="switchAddTab('photo')">&#128247; Upload / Camera Photos</button>
+        <button class="lens-btn" id="tabLookupIsbn" onclick="switchAddTab('isbn')">&#128218; ISBN / Title Quick-Add</button>
+      </div>
+      <div id="addPhotoPane">
+        <div class="dropzone" id="photoDropzone">
+          <div style="font-size:1.4rem;margin-bottom:6px;">&#128247;</div>
+          <div style="font-weight:600;margin-bottom:4px;">Drop book cover / ISBN photos here or click to select</div>
+          <div style="font-size:0.75rem;color:var(--muted);">Supports 1 photo or multi-angle sets (cover, spine, back barcode, copyright page) across multiple books</div>
+          <input type="file" id="photoFileInput" accept="image/*" multiple style="display:none;">
+        </div>
+        <div id="uploadPreviews" class="upload-previews"></div>
+        <div class="form-grid" style="margin-top:12px;">
+          <div>
+            <label class="field-lbl">Multi-Photo Grouping Mode</label>
+            <select id="uploadGroupMode">
+              <option value="auto">AI Auto-Partition (smart multi-book sessions)</option>
+              <option value="single_book">All selected photos = 1 single book</option>
+              <option value="one_per_photo">Each photo = separate book</option>
+            </select>
+          </div>
+          <div>
+            <label class="field-lbl">Optional Custom Shelf Group</label>
+            <input type="text" id="uploadCustomGroup" placeholder="e.g. Greenhouse Reference Shelf">
+          </div>
+        </div>
+        <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:14px;">
+          <button class="btn btn-primary" id="btnSubmitPhotos" disabled>SCAN &amp; CATALOG PHOTOS</button>
+        </div>
+      </div>
+      <div id="addIsbnPane" style="display:none;">
+        <div class="form-grid">
+          <div>
+            <label class="field-lbl">ISBN-13, ISBN-10, or Exact Book Title</label>
+            <input type="text" id="isbnQueryInput" placeholder="e.g. 9780881929997 or Manual of Woody Landscape Plants">
+          </div>
+          <div>
+            <label class="field-lbl">Optional Custom Shelf Group</label>
+            <input type="text" id="isbnCustomGroup" placeholder="e.g. Woody Plants Desk">
+          </div>
+        </div>
+        <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:14px;">
+          <button class="btn btn-primary" id="btnSubmitIsbn">LOOKUP &amp; CATALOG</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Snapshots & Revisions Modal -->
+  <div class="modal-backdrop" id="snapModal">
+    <div class="modal">
+      <div class="modal-hdr">
+        <h2>&#128190; SNAPSHOT VAULT &amp; CORRUPTION RECOVERY</h2>
+        <button class="btn btn-sm" onclick="closeModal('snapModal')">CLOSE &#10005;</button>
+      </div>
+      <p style="font-size:0.80rem;color:var(--text-soft);margin-bottom:14px;">
+        Automatic SHA-256 verified SQLite WAL snapshots are recorded as books are cataloged, edited, or deleted. Restoring any historical revision automatically creates a reversible <code>pre_restore_safety</code> checkpoint of your current state first.
+      </p>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:16px;">
+        <input type="text" id="snapLabelInput" style="flex:1;min-width:220px;" placeholder="Checkpoint note (e.g. Shelf B cataloged — 28 volumes)">
+        <button class="btn btn-gold" id="btnCreateSnapshot">+ CREATE SNAPSHOT</button>
+      </div>
+      <div id="snapListContainer"></div>
+    </div>
+  </div>
+
+  <!-- Export / Download Modal -->
+  <div class="modal-backdrop" id="exportModal">
+    <div class="modal narrow">
+      <div class="modal-hdr">
+        <h2>&#11015; EXPORT &amp; DOWNLOAD LIBRARY</h2>
+        <button class="btn btn-sm" onclick="closeModal('exportModal')">CLOSE &#10005;</button>
+      </div>
+      <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;padding:10px 12px;border:1px solid var(--border);border-radius:8px;background:var(--panel-soft);">
+        <span class="mono" style="font-size:0.74rem;">EXPORT SCOPE:</span>
+        <div style="display:flex;gap:8px;">
+          <label style="font-size:0.78rem;cursor:pointer;"><input type="radio" name="exportScope" value="all" checked> Entire Library (<span id="expAllCount">0</span>)</label>
+          <label style="font-size:0.78rem;cursor:pointer;"><input type="radio" name="exportScope" value="filtered"> Current Filtered View (<span id="expFiltCount">0</span>)</label>
+        </div>
+      </div>
+      <div class="export-grid">
+        <div class="export-card">
+          <h4>&#128202; Excel Workbook (.xlsx)</h4>
+          <p>Native 3-sheet styled spreadsheet: <strong>Library Catalog</strong> (including Curator Annotations &amp; Pairings), <strong>Groupings &amp; Pairings</strong>, and <strong>Inventory Summary</strong>.</p>
+          <button class="btn btn-primary" onclick="triggerExport('xlsx')">DOWNLOAD .XLSX</button>
+        </div>
+        <div class="export-card">
+          <h4>&#128214; Illustrated PDF (.pdf)</h4>
+          <p>Printable multi-page library dossier featuring embedded book cover photographs, specialty charts, descriptions, and highlighted Curator Annotations.</p>
+          <button class="btn btn-gold" onclick="triggerExport('pdf')">DOWNLOAD .PDF</button>
+        </div>
+        <div class="export-card">
+          <h4>&#128196; CSV Spreadsheet (.csv)</h4>
+          <p>UTF-8 BOM comma-separated table compatible with Excel, Numbers, Google Sheets, R, and Python pandas.</p>
+          <button class="btn btn-cyan" onclick="triggerExport('csv')">DOWNLOAD .CSV</button>
+        </div>
+        <div class="export-card">
+          <h4>&#128230; Full JSON Archive (.json)</h4>
+          <p>Complete lossless structured catalog export including every photo record, grouping, pairing score, and annotation.</p>
+          <button class="btn" onclick="triggerExport('json')">DOWNLOAD .JSON</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Pin Custom Pairing Modal -->
+  <div class="modal-backdrop" id="pairModal">
+    <div class="modal narrow">
+      <div class="modal-hdr">
+        <h2>&#128279; PIN CURATED BOOK PAIRING</h2>
+        <button class="btn btn-sm" onclick="closeModal('pairModal')">CLOSE &#10005;</button>
+      </div>
+      <div class="form-grid">
+        <div>
+          <label class="field-lbl">First Volume</label>
+          <select id="pairBookA"></select>
+        </div>
+        <div>
+          <label class="field-lbl">Companion Volume</label>
+          <select id="pairBookB"></select>
+        </div>
+      </div>
+      <div style="margin-top:10px;">
+        <label class="field-lbl">Pairing Relationship Note</label>
+        <input type="text" id="pairReasonInput" style="width:100%;" placeholder="e.g. Ideal companion: botanical taxonomy paired with Northeast field pruning guide">
+      </div>
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:14px;">
+        <button class="btn btn-gold" id="btnSavePairing">PIN PAIRING</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Full-Screen Photo Lightbox -->
+  <div class="lightbox" id="lightbox" onclick="this.classList.remove('open')">
+    <img id="lightboxImg" src="" alt="Book photograph">
+  </div>
+
+  <div class="toast" id="toast"></div>
+
+  <script>
+    const STATE = {
+      data: null,
+      view: localStorage.getItem('pbc_view') || 'gallery',
+      groupingLens: localStorage.getItem('pbc_lens') || 'pairings',
+      statsOpen: localStorage.getItem('pbc_stats') !== '0',
+      theme: localStorage.getItem('pbc_theme') || 'dark',
+      search: '',
+      specialty: '',
+      role: '',
+      annotatedOnly: false,
+      sort: 'newest',
+      activeBookId: null,
+      uploadQueue: [],
+    };
+
+    const CHART_COLORS = ['#34d399', '#fbbf24', '#22d3ee', '#a78bfa', '#fb7185', '#60a5fa', '#f97316', '#4ade80'];
+
+    function esc(str) {
+      return String(str ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    }
+
+    function showToast(msg, kind = 'ok') {
+      const el = document.getElementById('toast');
+      el.textContent = msg;
+      el.className = 'toast show ' + kind;
+      clearTimeout(el._t);
+      el._t = setTimeout(() => el.classList.remove('show'), 3600);
+    }
+
+    function openModal(id) { document.getElementById(id).classList.add('open'); }
+    function closeModal(id) { document.getElementById(id).classList.remove('open'); }
+
+    function applyTheme() {
+      document.documentElement.setAttribute('data-theme', STATE.theme);
+      localStorage.setItem('pbc_theme', STATE.theme);
+      document.getElementById('btnTheme').innerHTML = STATE.theme === 'dark' ? '&#9788; PARCHMENT' : '&#9790; OBSIDIAN';
+    }
+
+    async function api(path, opts = {}) {
+      const res = await fetch(path, {
+        headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
+        ...opts,
+      });
+      const json = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
+      if (!res.ok || json.ok === false) throw new Error(json.error || `HTTP ${res.status}`);
+      return json;
+    }
+
+    function primaryPhotoUrl(book, thumb = true) {
+      if (book.photos && book.photos.length) {
+        const match = book.photos.find(p => p.id === book.primary_photo_id) || book.photos[0];
+        return thumb ? match.thumb_url : match.url;
+      }
+      return book.publisher_cover_url || '';
+    }
+
+    function getFilteredBooks() {
+      if (!STATE.data) return [];
+      const q = STATE.search.trim().toLowerCase();
+      let list = STATE.data.books.filter(b => {
+        if (STATE.specialty && b.primary_specialty !== STATE.specialty) return false;
+        if (STATE.role && b.book_role !== STATE.role) return false;
+        if (STATE.annotatedOnly && !(b.annotations && b.annotations.length)) return false;
+        if (q) {
+          const hay = [
+            b.title, b.subtitle, (b.authors || []).join(' '), b.isbn_13, b.isbn_10,
+            b.publisher, b.primary_specialty, b.book_role, (b.plant_taxa || []).join(' '),
+            (b.key_topics || []).join(' '), b.custom_group, b.default_description,
+            (b.annotations || []).map(a => a.content).join(' ')
+          ].join(' ').toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+      const cmp = {
+        newest: (a, b) => (b.created_at || '').localeCompare(a.created_at || ''),
+        title: (a, b) => (a.title || '').localeCompare(b.title || ''),
+        author: (a, b) => ((a.authors && a.authors[0]) || 'zzz').localeCompare((b.authors && b.authors[0]) || 'zzz'),
+        year_desc: (a, b) => (b.publication_year || 0) - (a.publication_year || 0),
+        year_asc: (a, b) => (a.publication_year || 9999) - (b.publication_year || 9999),
+        paired: (a, b) => (b.pairings?.length || 0) - (a.pairings?.length || 0),
+      }[STATE.sort] || ((a, b) => 0);
+      return [...list].sort(cmp);
+    }
+
+    function renderHUD() {
+      const d = STATE.data;
+      if (!d) return;
+      const al = d.album_status || {};
+      const pill = document.getElementById('albumPill');
+      const dot = document.getElementById('statusDot');
+      const albumBar = document.getElementById('albumBar');
+      const albumTitle = al.album_title || d.collection_name || 'my-books';
+
+      document.getElementById('albumBarName').textContent = albumTitle;
+      document.getElementById('albumUrlInput').value = al.album_url || '';
+      document.getElementById('snapCount').textContent = d.snapshots_summary?.count ?? 0;
+
+      if (al.connected) {
+        pill.className = 'pill ok';
+        pill.textContent = `ALBUM: ${albumTitle.toUpperCase()} (${al.album_photo_count} PHOTOS)`;
+        dot.className = 'dot';
+        document.getElementById('albumBarMeta').textContent =
+          `STATUS: ${al.last_poll_status || 'connected'} • POLL: ${al.poll_interval_sec}s` +
+          (al.last_poll_at ? ` • LAST: ${al.last_poll_at.replace('T', ' ').slice(0, 19)} UTC` : '');
+      } else {
+        pill.className = 'pill gold';
+        pill.textContent = `ALBUM: ${albumTitle.toUpperCase()} (LINK NEEDED)`;
+        dot.className = 'dot warn';
+        document.getElementById('albumBarMeta').textContent = 'WAITING FOR SHARED ALBUM LINK';
+        if (!STATE._albumBarDismissed) albumBar.classList.remove('hidden');
+      }
+
+      const logsEl = document.getElementById('albumLogs');
+      if (al.logs && al.logs.length) {
+        logsEl.innerHTML = al.logs.slice(0, 14).map(l => {
+          const cls = l.level === 'success' ? 'ok' : l.level === 'warn' ? 'warn' : l.level === 'error' ? 'err' : '';
+          return `<div class="${cls}">[${esc(l.ts.slice(11, 19))}] ${esc(l.msg)}</div>`;
+        }).join('');
+      } else {
+        logsEl.innerHTML = '<div>No sync activity logged yet.</div>';
+      }
+
+      const st = d.stats || {};
+      document.getElementById('hudSummaryLine').textContent =
+        `${st.total_books || 0} VOLUMES • ${st.total_photos || 0} PHOTOS • ${st.total_pairings || 0} PAIRINGS • ${st.annotated_books || 0} ANNOTATED`;
+
+      // Update filter dropdown options while preserving selected values
+      const specSel = document.getElementById('filterSpecialty');
+      const roleSel = document.getElementById('filterRole');
+      const specs = (st.by_specialty || []).map(x => x.label);
+      const roles = (st.by_role || []).map(x => x.label);
+      specSel.innerHTML = '<option value="">All Specialties</option>' +
+        specs.map(s => `<option value="${esc(s)}" ${STATE.specialty === s ? 'selected' : ''}>${esc(s)}</option>`).join('');
+      roleSel.innerHTML = '<option value="">All Book Roles</option>' +
+        roles.map(r => `<option value="${esc(r)}" ${STATE.role === r ? 'selected' : ''}>${esc(r)}</option>`).join('');
+
+      document.getElementById('filterAnnotated').classList.toggle('active', STATE.annotatedOnly);
+      document.getElementById('btnClearFilters').style.display =
+        (STATE.search || STATE.specialty || STATE.role || STATE.annotatedOnly) ? 'inline-flex' : 'none';
+    }
+
+    function renderStats() {
+      const panel = document.getElementById('statsPanel');
+      panel.classList.toggle('collapsed', !STATE.statsOpen);
+      if (!STATE.statsOpen || !STATE.data) return;
+
+      const st = STATE.data.stats || {};
+      const span = (st.earliest_year && st.latest_year) ? `${st.earliest_year}–${st.latest_year}` : '—';
+      document.getElementById('kpiGrid').innerHTML = `
+        <div class="kpi-card"><div class="kpi-k">Total Volumes</div><div class="kpi-v emerald">${st.total_books || 0}</div><div class="kpi-sub">${st.isbn_verified_books || 0} ISBN verified</div></div>
+        <div class="kpi-card"><div class="kpi-k">Archived Photos</div><div class="kpi-v cyan">${st.total_photos || 0}</div><div class="kpi-sub">${st.multi_photo_books || 0} multi-angle sets</div></div>
+        <div class="kpi-card"><div class="kpi-k">Specialty Clusters</div><div class="kpi-v">${st.specialty_count || 0}</div><div class="kpi-sub">Fine-grained groupings</div></div>
+        <div class="kpi-card"><div class="kpi-k">Book Pairings</div><div class="kpi-v gold">${st.total_pairings || 0}</div><div class="kpi-sub">${st.paired_books || 0} paired volumes</div></div>
+        <div class="kpi-card"><div class="kpi-k">Annotated Books</div><div class="kpi-v gold">${st.annotated_books || 0}</div><div class="kpi-sub">${st.total_annotations || 0} total notes</div></div>
+        <div class="kpi-card"><div class="kpi-k">Imprint Span</div><div class="kpi-v">${span}</div><div class="kpi-sub">Earliest to newest edition</div></div>
+      `;
+
+      const specs = (st.by_specialty || []).slice(0, 7);
+      const maxSpec = Math.max(1, ...specs.map(s => s.count));
+      const specBars = specs.length ? specs.map(s => `
+        <div class="bar-row" onclick="toggleSpecialtyFilter('${esc(s.label)}')" title="Click to filter by ${esc(s.label)}">
+          <span class="bar-lbl">${esc(s.label)}</span>
+          <div class="bar-track"><div class="bar-fill" style="width:${Math.round((s.count / maxSpec) * 100)}%"></div></div>
+          <span class="bar-val">${s.count}</span>
+        </div>
+      `).join('') : '<div style="font-size:0.76rem;color:var(--muted);padding:12px 0;">Specialty clusters will populate automatically as books are scanned.</div>';
+
+      // SVG Donut Chart for Book Roles
+      const roles = (st.by_role || []).slice(0, 6);
+      const totalRoles = roles.reduce((s, r) => s + r.count, 0) || 1;
+      let cum = 0;
+      const circ = 2 * Math.PI * 38;
+      const slices = roles.map((r, idx) => {
+        const frac = r.count / totalRoles;
+        const dash = frac * circ;
+        const offset = -cum * circ;
+        cum += frac;
+        const col = CHART_COLORS[idx % CHART_COLORS.length];
+        return `<circle cx="50" cy="50" r="38" fill="none" stroke="${col}" stroke-width="14" stroke-dasharray="${dash.toFixed(2)} ${(circ - dash).toFixed(2)}" stroke-dashoffset="${offset.toFixed(2)}" transform="rotate(-90 50 50)"/>`;
+      }).join('');
+      const roleLegend = roles.length ? roles.map((r, idx) => `
+        <div class="legend-item" onclick="toggleRoleFilter('${esc(r.label)}')">
+          <span class="legend-dot" style="background:${CHART_COLORS[idx % CHART_COLORS.length]}"></span>
+          <span class="legend-name">${esc(r.label)}</span>
+          <span class="mono" style="font-weight:700;color:var(--text);">${r.count}</span>
+        </div>
+      `).join('') : '<div style="font-size:0.75rem;color:var(--muted);">No volumes yet</div>';
+
+      // Decade Histogram SVG
+      const decades = st.by_decade || [];
+      const maxDec = Math.max(1, ...decades.map(d => d.count));
+      let decHtml = '<div style="font-size:0.76rem;color:var(--muted);padding:12px 0;">Publication era histogram appears once dated volumes are added.</div>';
+      if (decades.length) {
+        const bw = Math.min(34, Math.floor(240 / Math.max(1, decades.length)) - 6);
+        const svgW = Math.max(240, decades.length * (bw + 10) + 20);
+        const bars = decades.map((d, i) => {
+          const h = Math.max(6, Math.round((d.count / maxDec) * 76));
+          const x = 12 + i * (bw + 10);
+          const y = 88 - h;
+          return `
+            <rect x="${x}" y="${y}" width="${bw}" height="${h}" rx="3" fill="${CHART_COLORS[i % CHART_COLORS.length]}" opacity="0.88"></rect>
+            <text x="${x + bw / 2}" y="${y - 4}" text-anchor="middle" fill="currentColor" font-size="9" font-family="JetBrains Mono">${d.count}</text>
+            <text x="${x + bw / 2}" y="103" text-anchor="middle" fill="var(--muted)" font-size="8.5" font-family="JetBrains Mono">${esc(d.label)}</text>
+          `;
+        }).join('');
+        decHtml = `<svg viewBox="0 0 ${svgW} 112" style="width:100%;height:112px;color:var(--text);">${bars}</svg>`;
+      }
+
+      // Curation Readiness Gauges
+      const tb = st.total_books || 0;
+      const pct = n => tb ? Math.round((n / tb) * 100) : 0;
+      const gauges = [
+        ['ISBN Verified', pct(st.isbn_verified_books || 0), '#34d399'],
+        ['Multi-Photo Coverage', pct(st.multi_photo_books || 0), '#22d3ee'],
+        ['Paired Companions', pct(st.paired_books || 0), '#fbbf24'],
+        ['Curator Annotated', pct(st.annotated_books || 0), '#a78bfa'],
+      ].map(([lbl, p, col]) => `
+        <div class="bar-row" style="cursor:default;">
+          <span class="bar-lbl">${lbl}</span>
+          <div class="bar-track"><div class="bar-fill" style="width:${p}%;background:${col}"></div></div>
+          <span class="bar-val">${p}%</span>
+        </div>
+      `).join('');
+
+      document.getElementById('chartsGrid').innerHTML = `
+        <div class="chart-card">
+          <div class="chart-title">Micro-Specialty Distribution <span class="chart-hint">click to filter</span></div>
+          ${specBars}
+        </div>
+        <div class="chart-card">
+          <div class="chart-title">Functional Book Roles <span class="chart-hint">click to filter</span></div>
+          <div class="donut-wrap">
+            <svg viewBox="0 0 100 100" width="96" height="96">
+              <circle cx="50" cy="50" r="38" fill="none" stroke="rgba(128,160,145,0.16)" stroke-width="14"/>
+              ${slices}
+              <text x="50" y="54" text-anchor="middle" fill="var(--text)" font-family="JetBrains Mono" font-size="14" font-weight="700">${tb}</text>
+            </svg>
+            <div class="donut-legend">${roleLegend}</div>
+          </div>
+        </div>
+        <div class="chart-card">
+          <div class="chart-title">Publication Era Histogram</div>
+          ${decHtml}
+        </div>
+        <div class="chart-card">
+          <div class="chart-title">Curation &amp; Data Coverage</div>
+          ${gauges}
+        </div>
+      `;
+    }
+
+    function toggleSpecialtyFilter(s) {
+      STATE.specialty = (STATE.specialty === s) ? '' : s;
+      renderAll();
+    }
+    function toggleRoleFilter(r) {
+      STATE.role = (STATE.role === r) ? '' : r;
+      renderAll();
+    }
+
+    function renderViewport() {
+      const vp = document.getElementById('libraryViewport');
+      const books = getFilteredBooks();
+      const total = STATE.data?.books?.length || 0;
+      document.getElementById('resultCount').textContent =
+        total ? `Showing ${books.length} of ${total} volume(s)` : '0 volumes cataloged';
+      document.getElementById('expAllCount').textContent = total;
+      document.getElementById('expFiltCount').textContent = books.length;
+
+      if (total === 0) {
+        const connected = STATE.data?.album_status?.connected;
+        vp.innerHTML = `
+          <div class="empty-vault">
+            <span class="pill ok" style="margin-bottom:12px;">VAULT ONLINE &bull; BASELINE SNAPSHOT SECURED</span>
+            <h2>Ready for Your Photo Book Library</h2>
+            <p>Drop book cover, spine, copyright, or ISBN photos into your connected Google Photos album &mdash; or upload directly below &mdash; to automatically identify, enrich, group, pair, and snapshot your collection.</p>
+            <div class="empty-steps">
+              <div class="empty-step">
+                <div class="step-n">STEP 01 // GOOGLE PHOTOS</div>
+                <h4>Link Shared Album</h4>
+                <p>${connected ? 'Connected and actively polling every 90s for newly added photos.' : 'Open your album in Google Photos &rarr; Share &rarr; Create link &rarr; paste in the Album bar above.'}</p>
+              </div>
+              <div class="empty-step">
+                <div class="step-n">STEP 02 // COVER &amp; ISBN AI</div>
+                <h4>Multi-Image Scanning</h4>
+                <p>Segments rapid multi-book sessions, reads covers &amp; barcodes, and enriches via Open Library + Google Books.</p>
+              </div>
+              <div class="empty-step">
+                <div class="step-n">STEP 03 // GROUP &amp; PAIR</div>
+                <h4>Closely-Related Taxonomy</h4>
+                <p>Organizes horticultural volumes into micro-specialties, plant taxa clusters, and Theory &harr; Practice pairings.</p>
+              </div>
+            </div>
+            <div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap;">
+              <button class="btn btn-primary" onclick="openModal('addModal')">+ UPLOAD BOOK PHOTOS / ISBN</button>
+              <button class="btn btn-gold" onclick="document.getElementById('albumBar').classList.remove('hidden');document.getElementById('albumUrlInput').focus();">&#9881; ${connected ? 'MANAGE ALBUM LINK' : 'CONNECT GOOGLE PHOTOS ALBUM'}</button>
+            </div>
+          </div>
+        `;
+        return;
+      }
+
+      if (!books.length) {
+        vp.innerHTML = `<div class="empty-vault"><h2>No Matching Volumes</h2><p>Adjust your search or specialty filters to see the rest of the library.</p><button class="btn btn-primary" onclick="clearFilters()">RESET FILTERS</button></div>`;
+        return;
+      }
+
+      if (STATE.view === 'gallery') renderGallery(vp, books);
+      else if (STATE.view === 'shelf') renderShelf(vp, books);
+      else if (STATE.view === 'groupings') renderGroupings(vp, books);
+      else if (STATE.view === 'ledger') renderLedger(vp, books);
+      else renderDossier(vp, books);
+    }
+
+    function renderGallery(vp, books) {
+      vp.innerHTML = `<div class="gallery-grid">${books.map(b => {
+        const cov = primaryPhotoUrl(b, true);
+        const phCount = (b.photos || []).length;
+        const annCount = (b.annotations || []).length;
+        const pairCount = (b.pairings || []).length;
+        const pinnedAnn = (b.annotations || [])[0];
+        const extras = (b.photos || []).slice(0, 4);
+        return `
+          <article class="book-card" onclick="openBookDetail('${b.id}')">
+            <div class="cover-stage">
+              ${cov ? `<img src="${esc(cov)}" alt="${esc(b.title)}" loading="lazy">`
+                : `<div class="cover-placeholder"><span>&#127807;</span><span>${esc(b.title)}</span></div>`}
+              <div class="cover-badges">
+                <span class="badge-float">${phCount || 0} PHOTO${phCount === 1 ? '' : 'S'}</span>
+                ${annCount ? `<span class="badge-float ann">&#9998; ${annCount} NOTE${annCount === 1 ? '' : 'S'}</span>` : ''}
+              </div>
+              ${phCount > 1 ? `<div class="mini-strip">${extras.map(p => `<img src="${esc(p.thumb_url)}" alt="">`).join('')}</div>` : ''}
+            </div>
+            <div class="card-content">
+              <div class="card-spec">${esc(b.primary_specialty)}</div>
+              <div class="card-title">${esc(b.title)}</div>
+              <div class="card-author">${esc((b.authors || []).join(', ') || 'Unknown Author')}</div>
+              <div class="card-meta">${[b.publication_year, b.publisher, b.book_role].filter(Boolean).map(esc).join(' • ')}</div>
+              ${pinnedAnn ? `<div class="card-ann-preview">${esc(pinnedAnn.content)}</div>` : ''}
+              <div class="card-foot">
+                <span class="mono" style="font-size:0.66rem;color:var(--cyan);">${pairCount ? `&#128279; ${pairCount} paired` : esc(b.isbn_13 || 'No ISBN')}</span>
+                <button class="btn btn-sm btn-gold" onclick="event.stopPropagation();openBookDetail('${b.id}', true)">+ NOTE</button>
+              </div>
+            </div>
+          </article>
+        `;
+      }).join('')}</div>`;
+    }
+
+    function renderShelf(vp, books) {
+      const bySpec = {};
+      for (const b of books) {
+        const sp = b.primary_specialty || 'General Horticulture & Reference';
+        (bySpec[sp] = bySpec[sp] || []).push(b);
+      }
+      const entries = Object.entries(bySpec).sort((a, b) => b[1].length - a[1].length);
+      vp.innerHTML = entries.map(([spec, list]) => `
+        <section class="shelf-section">
+          <div class="shelf-head">
+            <h3>${esc(spec)}</h3>
+            <span class="pill ok">${list.length} VOLUME${list.length === 1 ? '' : 'S'}</span>
+          </div>
+          <div class="shelf-row">
+            ${list.map(b => {
+              const cov = primaryPhotoUrl(b, true);
+              return `
+                <div class="shelf-book" onclick="openBookDetail('${b.id}')" title="${esc(b.title)} — ${esc((b.authors || []).join(', '))}">
+                  <div class="shelf-cover">
+                    ${cov ? `<img src="${esc(cov)}" alt="${esc(b.title)}" loading="lazy">`
+                      : `<div style="padding:10px;text-align:center;font-family:var(--font-serif);font-size:0.9rem;">${esc(b.title)}</div>`}
+                    <div class="shelf-spine-bar"></div>
+                  </div>
+                  <div class="shelf-caption">${esc(b.title)}</div>
+                </div>
+              `;
+            }).join('')}
+          </div>
+          <div class="shelf-plank"></div>
+        </section>
+      `).join('');
+    }
+
+    function renderGroupings(vp, books) {
+      const bookMap = Object.fromEntries(books.map(b => [b.id, b]));
+      const visibleIds = new Set(books.map(b => b.id));
+      const lenses = [
+        ['pairings', '&#128279; Companion Pairings (Dyads)'],
+        ['by_specialty', 'Micro-Specialty Clusters'],
+        ['by_taxa', 'Plant & Taxa Affinity'],
+        ['by_role', 'Functional Book Roles'],
+        ['by_lineage', 'Author, Press & Shelves'],
+        ['by_era_region', 'Era & Climate Region'],
+      ];
+
+      let html = `
+        <div class="lens-bar">
+          ${lenses.map(([k, lbl]) => `<button class="lens-btn ${STATE.groupingLens === k ? 'active' : ''}" onclick="setGroupingLens('${k}')">${lbl}</button>`).join('')}
+          <button class="btn btn-gold btn-sm" style="margin-left:auto;" onclick="openPinPairingModal()">+ PIN CUSTOM PAIRING</button>
+        </div>
+      `;
+
+      if (STATE.groupingLens === 'pairings') {
+        const pairs = (STATE.data.pairings || []).filter(p => visibleIds.has(p.book_a_id) && visibleIds.has(p.book_b_id));
+        if (!pairs.length) {
+          html += `<div class="empty-vault" style="padding:28px;"><h2>No Companion Pairings Yet</h2><p>As soon as 2+ closely-related volumes share taxa, specialty (Theory &harr; Practice), or author lineage, pairings appear here automatically &mdash; or pin one manually above.</p></div>`;
+        } else {
+          html += `<div class="pairings-grid">${pairs.map(p => {
+            const ba = bookMap[p.book_a_id];
+            const bb = bookMap[p.book_b_id];
+            const ca = primaryPhotoUrl(ba, true);
+            const cb = primaryPhotoUrl(bb, true);
+            const typeBadge = p.pairing_type.replace(/_/g, ' ').toUpperCase();
+            return `
+              <div class="pair-card">
+                <div class="pair-head">
+                  <span class="pill ${p.is_manual ? 'gold' : 'cyan'}">${p.is_manual ? '&#9733; CURATED PIN' : esc(typeBadge)}</span>
+                  <div style="display:flex;gap:8px;align-items:center;">
+                    <span class="mono" style="font-size:0.70rem;color:var(--emerald);">${Math.round((p.affinity_score || 0) * 100)}% MATCH</span>
+                    ${p.is_manual ? `<button class="btn btn-sm btn-rose" onclick="unpinPairing('${p.id}')">UNPIN</button>` : ''}
+                  </div>
+                </div>
+                <div class="pair-body">
+                  <div class="pair-mini" onclick="openBookDetail('${ba.id}')">
+                    ${ca ? `<img src="${esc(ca)}" alt="">` : `<div class="ph"></div>`}
+                    <div><div class="pair-mini-title">${esc(ba.title)}</div><div class="pair-mini-meta">${esc(ba.book_role)} ${ba.publication_year ? '• ' + ba.publication_year : ''}</div></div>
+                  </div>
+                  <div class="pair-bridge">&harr;</div>
+                  <div class="pair-mini" onclick="openBookDetail('${bb.id}')">
+                    ${cb ? `<img src="${esc(cb)}" alt="">` : `<div class="ph"></div>`}
+                    <div><div class="pair-mini-title">${esc(bb.title)}</div><div class="pair-mini-meta">${esc(bb.book_role)} ${bb.publication_year ? '• ' + bb.publication_year : ''}</div></div>
+                  </div>
+                </div>
+                <div class="pair-reason">${esc(p.reason)}</div>
+              </div>
+            `;
+          }).join('')}</div>`;
+        }
+      } else {
+        const groups = (STATE.data.groupings?.[STATE.groupingLens] || [])
+          .map(g => ({ ...g, visibleBooks: g.book_ids.filter(id => visibleIds.has(id)).map(id => bookMap[id]) }))
+          .filter(g => g.visibleBooks.length > 0);
+        html += groups.map(g => `
+          <section class="cluster-card">
+            <div class="cluster-hdr">
+              <h3>${esc(g.name)}</h3>
+              <span class="pill ok">${g.visibleBooks.length} VOLUME${g.visibleBooks.length === 1 ? '' : 'S'}</span>
+            </div>
+            <div class="cluster-strip">
+              ${g.visibleBooks.map(b => {
+                const cov = primaryPhotoUrl(b, true);
+                return `
+                  <div class="pair-mini" onclick="openBookDetail('${b.id}')">
+                    ${cov ? `<img src="${esc(cov)}" alt="">` : `<div class="ph"></div>`}
+                    <div>
+                      <div class="pair-mini-title">${esc(b.title)}</div>
+                      <div class="pair-mini-meta">${esc((b.authors || []).slice(0, 2).join(', ') || b.publisher || '')}</div>
+                      <div class="pair-mini-meta" style="color:var(--emerald);">${esc(b.book_role)}</div>
+                    </div>
+                  </div>
+                `;
+              }).join('')}
+            </div>
+          </section>
+        `).join('');
+      }
+      vp.innerHTML = html;
+    }
+
+    function renderLedger(vp, books) {
+      vp.innerHTML = `
+        <div class="ledger-wrap">
+          <table class="ledger">
+            <thead>
+              <tr>
+                <th>Cover</th><th>Title &amp; Subtitle</th><th>Author(s)</th><th>Year</th>
+                <th>ISBN-13</th><th>Micro-Specialty</th><th>Role</th><th>Taxa / Focus</th>
+                <th>Pairs</th><th>Notes</th><th></th>
+              </tr>
+            </thead>
+            <tbody>
+              ${books.map(b => {
+                const cov = primaryPhotoUrl(b, true);
+                return `
+                  <tr>
+                    <td>${cov ? `<img class="t-thumb" src="${esc(cov)}" onclick="openBookDetail('${b.id}')">` : '&mdash;'}</td>
+                    <td>
+                      <div class="t-title" onclick="openBookDetail('${b.id}')">${esc(b.title)}</div>
+                      ${b.subtitle ? `<div style="font-size:0.70rem;color:var(--muted);">${esc(b.subtitle)}</div>` : ''}
+                    </td>
+                    <td>${esc((b.authors || []).join(', ') || '—')}</td>
+                    <td class="mono">${b.publication_year || '—'}</td>
+                    <td class="mono" style="font-size:0.70rem;">${esc(b.isbn_13 || b.isbn_10 || '—')}</td>
+                    <td><span class="pill ok">${esc(b.primary_specialty)}</span></td>
+                    <td>${esc(b.book_role)}</td>
+                    <td style="font-size:0.72rem;">${esc((b.plant_taxa || []).slice(0, 3).join(', ') || '—')}</td>
+                    <td class="mono">${b.pairings?.length || 0}</td>
+                    <td class="mono" style="color:var(--gold);">${b.annotations?.length || 0}</td>
+                    <td><button class="btn btn-sm" onclick="openBookDetail('${b.id}', true)">ANNOTATE</button></td>
+                  </tr>
+                `;
+              }).join('')}
+            </tbody>
+          </table>
+        </div>
+      `;
+    }
+
+    function renderDossier(vp, books) {
+      vp.innerHTML = `<div class="dossier-list">${books.map(b => {
+        const cov = primaryPhotoUrl(b, false);
+        const anns = b.annotations || [];
+        const pairs = b.pairings || [];
+        return `
+          <article class="dossier-card">
+            <div class="dossier-media">
+              ${cov ? `<img class="dossier-hero" src="${esc(cov)}" alt="${esc(b.title)}" onclick="openLightbox('${esc(cov)}')">`
+                : `<div class="dossier-hero" style="display:flex;align-items:center;justify-content:center;color:var(--muted);">No Photo</div>`}
+              ${(b.photos || []).length > 1 ? `
+                <div class="dossier-thumbs">
+                  ${b.photos.map(p => `<img src="${esc(p.thumb_url)}" title="${esc(p.photo_role)}" onclick="openLightbox('${esc(p.url)}')">`).join('')}
+                </div>` : ''}
+            </div>
+            <div>
+              <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap;">
+                <div>
+                  <h3 class="dossier-title">${esc(b.title)}</h3>
+                  ${b.subtitle ? `<div class="dossier-sub">${esc(b.subtitle)}</div>` : ''}
+                  <div style="font-size:0.84rem;color:var(--text-soft);margin-top:4px;">
+                    <strong>${esc((b.authors || []).join(', ') || 'Unknown Author')}</strong>
+                    ${b.publisher ? ` &bull; ${esc(b.publisher)}` : ''}
+                    ${b.publication_year ? ` (${b.publication_year})` : ''}
+                    ${b.isbn_13 ? ` &bull; <span class="mono" style="font-size:0.74rem;">ISBN ${esc(b.isbn_13)}</span>` : ''}
+                  </div>
+                </div>
+                <div style="display:flex;gap:6px;">
+                  <button class="btn btn-gold btn-sm" onclick="openBookDetail('${b.id}', true)">+ ADD ANNOTATION</button>
+                  <button class="btn btn-sm" onclick="openBookDetail('${b.id}')">INSPECT / EDIT</button>
+                </div>
+              </div>
+              <div class="dossier-pills">
+                <span class="pill ok">${esc(b.primary_specialty)}</span>
+                <span class="pill cyan">${esc(b.book_role)}</span>
+                ${b.binding_format ? `<span class="pill">${esc(b.binding_format)}</span>` : ''}
+                ${b.physical_condition ? `<span class="pill">${esc(b.physical_condition)}</span>` : ''}
+                ${(b.plant_taxa || []).map(t => `<span class="pill gold">${esc(t)}</span>`).join('')}
+              </div>
+              <div class="dossier-desc">
+                <span class="mono" style="font-size:0.65rem;color:var(--muted);display:block;margin-bottom:2px;">DEFAULT DESCRIPTION</span>
+                ${esc(b.default_description || 'No description yet.')}
+              </div>
+              <div class="ann-box">
+                <div class="ann-box-title">CURATOR ANNOTATIONS (${anns.length})</div>
+                ${anns.length ? anns.map(a => `
+                  <div class="ann-entry">
+                    <div class="ann-entry-meta">
+                      <span>${esc(a.note_type.replace(/_/g, ' ').toUpperCase())} &bull; ${esc(a.author_label)}</span>
+                      <span>${esc((a.created_at || '').slice(0, 10))}</span>
+                    </div>
+                    <div>${esc(a.content)}</div>
+                  </div>
+                `).join('') : '<div style="font-size:0.78rem;color:var(--muted);">No curator annotations added yet. Click + ADD ANNOTATION to layer notes beneath the default description.</div>'}
+              </div>
+              ${pairs.length ? `
+                <div style="margin-top:10px;display:flex;flex-wrap:wrap;gap:6px;align-items:center;">
+                  <span class="mono" style="font-size:0.66rem;color:var(--muted);">PAIRED COMPANIONS:</span>
+                  ${pairs.map(p => `<button class="btn btn-sm btn-cyan" onclick="openBookDetail('${p.partner_id}')">&#128279; ${esc(p.partner_title)} (${Math.round((p.affinity_score || 0)*100)}%)</button>`).join('')}
+                </div>` : ''}
+            </div>
+          </article>
+        `;
+      }).join('')}</div>`;
+    }
+
+    function openLightbox(url) {
+      document.getElementById('lightboxImg').src = url;
+      document.getElementById('lightbox').classList.add('open');
+    }
+
+    function openBookDetail(bookId, focusAnnotation = false) {
+      const b = STATE.data?.books?.find(x => x.id === bookId);
+      if (!b) return;
+      STATE.activeBookId = bookId;
+      document.getElementById('bookModalHeading').textContent = `VOLUME // ${b.title.toUpperCase().slice(0, 62)}`;
+
+      const primaryUrl = primaryPhotoUrl(b, false);
+      const otherBooks = STATE.data.books.filter(x => x.id !== bookId);
+      const specs = STATE.data.taxonomy?.specialties || [];
+      const roles = STATE.data.taxonomy?.roles || [];
+
+      document.getElementById('bookModalBody').innerHTML = `
+        <div class="detail-grid">
+          <div>
+            ${primaryUrl ? `<img id="detailMainImg" src="${esc(primaryUrl)}" style="width:100%;aspect-ratio:3/4;object-fit:cover;border-radius:9px;border:1px solid var(--border);cursor:zoom-in;" onclick="openLightbox(this.src)">`
+              : `<div style="width:100%;aspect-ratio:3/4;border-radius:9px;border:1px solid var(--border);display:flex;align-items:center;justify-content:center;color:var(--muted);">No Photo</div>`}
+            <div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:10px;">
+              ${(b.photos || []).map(p => `
+                <div style="position:relative;display:flex;flex-direction:column;gap:3px;width:62px;">
+                  <img src="${esc(p.thumb_url)}" style="width:62px;height:78px;object-fit:cover;border-radius:5px;border:2px solid ${p.id === b.primary_photo_id ? 'var(--emerald)' : 'var(--border)'};cursor:pointer;"
+                    onclick="document.getElementById('detailMainImg').src='${esc(p.url)}'">
+                  <span class="mono" style="font-size:0.56rem;text-align:center;color:var(--muted);">${esc(p.photo_role)}</span>
+                  <div style="display:flex;gap:2px;justify-content:center;">
+                    ${p.id !== b.primary_photo_id ? `<button class="btn btn-sm" style="padding:2px 4px;font-size:0.58rem;" title="Set as primary cover" onclick="setPrimaryCover('${b.id}','${p.id}')">&#9733;</button>` : ''}
+                    ${(b.photos || []).length > 1 ? `<button class="btn btn-sm btn-gold" style="padding:2px 4px;font-size:0.58rem;" title="Split this photo into its own book" onclick="splitPhoto('${b.id}','${p.id}')">&#9986;</button>` : ''}
+                  </div>
+                </div>
+              `).join('')}
+            </div>
+            <div style="margin-top:12px;display:flex;flex-direction:column;gap:7px;">
+              <label class="btn btn-sm" style="cursor:pointer;">+ ATTACH EXTRA PHOTO <input type="file" accept="image/*" style="display:none;" onchange="attachExtraPhoto('${b.id}', this)"></label>
+              ${otherBooks.length ? `
+                <div style="display:flex;gap:5px;">
+                  <select id="mergeSourceSel" style="flex:1;font-size:0.72rem;padding:5px;">
+                    <option value="">Merge another book into this one...</option>
+                    ${otherBooks.map(ob => `<option value="${ob.id}">${esc(ob.title.slice(0, 40))}</option>`).join('')}
+                  </select>
+                  <button class="btn btn-sm" onclick="mergeIntoBook('${b.id}')">MERGE</button>
+                </div>` : ''}
+            </div>
+          </div>
+
+          <div>
+            <h3 class="dossier-title">${esc(b.title)}</h3>
+            ${b.subtitle ? `<div class="dossier-sub">${esc(b.subtitle)}</div>` : ''}
+            <div class="dossier-pills">
+              <span class="pill ok">${esc(b.primary_specialty)}</span>
+              <span class="pill cyan">${esc(b.book_role)}</span>
+              ${b.isbn_13 ? `<span class="pill">ISBN-13: ${esc(b.isbn_13)}</span>` : ''}
+              ${b.lc_classification ? `<span class="pill">LC: ${esc(b.lc_classification)}</span>` : ''}
+              ${b.custom_group ? `<span class="pill gold">Shelf: ${esc(b.custom_group)}</span>` : ''}
+            </div>
+
+            <!-- Default Description (preserved cleanly) -->
+            <div style="border:1px solid var(--border);border-radius:8px;background:var(--panel-soft);padding:12px;margin-top:8px;">
+              <div class="mono" style="font-size:0.66rem;color:var(--emerald);margin-bottom:5px;">DEFAULT DESCRIPTION (AI + BIBLIOGRAPHIC)</div>
+              <div style="font-size:0.84rem;color:var(--text-soft);line-height:1.58;">${esc(b.default_description || 'No description generated yet.')}</div>
+              ${b.condition_notes ? `<div style="margin-top:8px;font-size:0.75rem;color:var(--muted);"><strong>Condition:</strong> ${esc(b.physical_condition || '')} &mdash; ${esc(b.condition_notes)}</div>` : ''}
+            </div>
+
+            <!-- Layered Curator Annotations -->
+            <div class="ann-box" style="margin-top:12px;">
+              <div class="ann-box-title">&#9998; CURATOR ANNOTATIONS (${(b.annotations || []).length})</div>
+              <div id="detailAnnList">
+                ${(b.annotations || []).length ? b.annotations.map(a => `
+                  <div class="ann-entry">
+                    <div class="ann-entry-meta">
+                      <span>${esc(a.note_type.replace(/_/g, ' ').toUpperCase())} &bull; ${esc(a.author_label)} &bull; ${esc((a.created_at || '').slice(0, 10))}</span>
+                      <button class="btn btn-sm btn-rose" style="padding:1px 6px;font-size:0.60rem;" onclick="deleteAnnotation('${a.id}')">REMOVE</button>
+                    </div>
+                    <div style="white-space:pre-wrap;">${esc(a.content)}</div>
+                  </div>
+                `).join('') : '<div style="font-size:0.78rem;color:var(--muted);margin-bottom:8px;">No personal annotations yet. Add provenance, propagation recipes, plate notes, or garden cross-references below without overwriting the default description.</div>'}
+              </div>
+              <div style="margin-top:10px;padding-top:10px;border-top:1px dashed rgba(251,191,36,0.3);">
+                <div style="display:flex;gap:8px;margin-bottom:6px;flex-wrap:wrap;">
+                  <select id="newAnnType" style="font-size:0.75rem;padding:5px 8px;">
+                    <option value="curator_note">Curator Note</option>
+                    <option value="botanical_bookmark">Botanical Bookmark / Plate Ref</option>
+                    <option value="garden_crossref">Garden Cross-Reference</option>
+                    <option value="provenance">Provenance / Acquisition</option>
+                    <option value="condition_note">Condition / Binding Note</option>
+                  </select>
+                  <input type="text" id="newAnnAuthor" value="Curator" style="width:130px;font-size:0.75rem;padding:5px 8px;" placeholder="Label">
+                </div>
+                <textarea id="newAnnContent" placeholder="Write an annotation to layer beneath the default description..."></textarea>
+                <div style="display:flex;justify-content:flex-end;margin-top:6px;">
+                  <button class="btn btn-gold btn-sm" onclick="submitAnnotation('${b.id}')">+ SAVE ANNOTATION</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Paired Books -->
+            <div style="margin-top:14px;">
+              <div class="mono" style="font-size:0.68rem;color:var(--cyan);margin-bottom:6px;">PAIRED &amp; CLOSELY-RELATED COMPANIONS (${(b.pairings || []).length})</div>
+              <div style="display:flex;flex-direction:column;gap:6px;">
+                ${(b.pairings || []).length ? b.pairings.map(p => `
+                  <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:8px 10px;border:1px solid var(--border);border-radius:7px;background:var(--panel-soft);">
+                    <div style="cursor:pointer;" onclick="openBookDetail('${p.partner_id}')">
+                      <strong style="color:var(--text);font-size:0.84rem;">${esc(p.partner_title)}</strong>
+                      <div style="font-size:0.72rem;color:var(--muted);">${esc(p.reason)}</div>
+                    </div>
+                    <span class="pill ${p.is_manual ? 'gold' : 'cyan'}">${Math.round((p.affinity_score || 0) * 100)}%</span>
+                  </div>
+                `).join('') : '<div style="font-size:0.76rem;color:var(--muted);">No pairings yet for this volume.</div>'}
+              </div>
+            </div>
+
+            <!-- Editable Metadata Drawer -->
+            <details style="margin-top:16px;border:1px solid var(--border);border-radius:8px;padding:10px 12px;background:var(--panel-soft);">
+              <summary class="mono" style="cursor:pointer;font-size:0.72rem;font-weight:700;color:var(--text);">&#9998; EDIT BIBLIOGRAPHIC METADATA &amp; TAXONOMY</summary>
+              <div class="form-grid" style="margin-top:12px;">
+                <div><label class="field-lbl">Title</label><input id="edTitle" value="${esc(b.title)}"></div>
+                <div><label class="field-lbl">Subtitle</label><input id="edSubtitle" value="${esc(b.subtitle)}"></div>
+                <div><label class="field-lbl">Authors (comma separated)</label><input id="edAuthors" value="${esc((b.authors || []).join(', '))}"></div>
+                <div><label class="field-lbl">ISBN-13</label><input id="edIsbn13" value="${esc(b.isbn_13)}"></div>
+                <div><label class="field-lbl">Publisher</label><input id="edPublisher" value="${esc(b.publisher)}"></div>
+                <div><label class="field-lbl">Publication Year</label><input id="edYear" type="number" value="${b.publication_year || ''}"></div>
+                <div>
+                  <label class="field-lbl">Micro-Specialty</label>
+                  <select id="edSpecialty">
+                    ${Array.from(new Set([...specs, b.primary_specialty])).map(s => `<option value="${esc(s)}" ${s === b.primary_specialty ? 'selected' : ''}>${esc(s)}</option>`).join('')}
+                  </select>
+                </div>
+                <div>
+                  <label class="field-lbl">Functional Book Role</label>
+                  <select id="edRole">
+                    ${Array.from(new Set([...roles, b.book_role])).map(r => `<option value="${esc(r)}" ${r === b.book_role ? 'selected' : ''}>${esc(r)}</option>`).join('')}
+                  </select>
+                </div>
+                <div><label class="field-lbl">Plant Taxa / Focus (comma separated)</label><input id="edTaxa" value="${esc((b.plant_taxa || []).join(', '))}"></div>
+                <div><label class="field-lbl">Key Topics (comma separated)</label><input id="edTopics" value="${esc((b.key_topics || []).join(', '))}"></div>
+                <div><label class="field-lbl">Climate / Region</label><input id="edRegion" value="${esc(b.climate_region)}"></div>
+                <div><label class="field-lbl">Custom Shelf Group</label><input id="edCustomGroup" value="${esc(b.custom_group)}"></div>
+                <div><label class="field-lbl">Binding Format</label><input id="edFormat" value="${esc(b.binding_format)}"></div>
+                <div><label class="field-lbl">Physical Condition</label><input id="edCond" value="${esc(b.physical_condition)}"></div>
+              </div>
+              <label class="field-lbl">Default Description</label>
+              <textarea id="edDesc">${esc(b.default_description)}</textarea>
+              <div style="display:flex;justify-content:flex-end;margin-top:10px;">
+                <button class="btn btn-primary" onclick="saveBookEdits('${b.id}')">SAVE METADATA CHANGES</button>
+              </div>
+            </details>
+          </div>
+        </div>
+      `;
+      openModal('bookModal');
+      if (focusAnnotation) {
+        setTimeout(() => document.getElementById('newAnnContent')?.focus(), 120);
+      }
+    }
+
+    async function submitAnnotation(bookId) {
+      const content = document.getElementById('newAnnContent').value.trim();
+      const note_type = document.getElementById('newAnnType').value;
+      const author_label = document.getElementById('newAnnAuthor').value.trim() || 'Curator';
+      if (!content) return showToast('Enter an annotation first', 'err');
+      try {
+        const res = await api(`/api/books/${bookId}/annotations`, {
+          method: 'POST',
+          body: JSON.stringify({ content, note_type, author_label }),
+        });
+        STATE.data = res.bootstrap;
+        renderAll();
+        openBookDetail(bookId);
+        showToast('Annotation layered onto volume', 'ok');
+      } catch (e) { showToast(e.message, 'err'); }
+    }
+
+    async function deleteAnnotation(annId) {
+      if (!confirm('Remove this annotation?')) return;
+      try {
+        const res = await api(`/api/annotations/${annId}`, { method: 'DELETE' });
+        STATE.data = res.bootstrap;
+        renderAll();
+        if (STATE.activeBookId) openBookDetail(STATE.activeBookId);
+        showToast('Annotation removed', 'ok');
+      } catch (e) { showToast(e.message, 'err'); }
+    }
+
+    async function saveBookEdits(bookId) {
+      const payload = {
+        title: document.getElementById('edTitle').value,
+        subtitle: document.getElementById('edSubtitle').value,
+        authors: document.getElementById('edAuthors').value,
+        isbn_13: document.getElementById('edIsbn13').value,
+        publisher: document.getElementById('edPublisher').value,
+        publication_year: document.getElementById('edYear').value || null,
+        primary_specialty: document.getElementById('edSpecialty').value,
+        book_role: document.getElementById('edRole').value,
+        plant_taxa: document.getElementById('edTaxa').value,
+        key_topics: document.getElementById('edTopics').value,
+        climate_region: document.getElementById('edRegion').value,
+        custom_group: document.getElementById('edCustomGroup').value,
+        binding_format: document.getElementById('edFormat').value,
+        physical_condition: document.getElementById('edCond').value,
+        default_description: document.getElementById('edDesc').value,
+      };
+      try {
+        const res = await api(`/api/books/${bookId}`, { method: 'PATCH', body: JSON.stringify(payload) });
+        STATE.data = res.bootstrap;
+        renderAll();
+        openBookDetail(bookId);
+        showToast('Volume metadata & pairings updated', 'ok');
+      } catch (e) { showToast(e.message, 'err'); }
+    }
+
+    async function setPrimaryCover(bookId, photoId) {
+      try {
+        const res = await api(`/api/books/${bookId}`, { method: 'PATCH', body: JSON.stringify({ primary_photo_id: photoId }) });
+        STATE.data = res.bootstrap;
+        renderAll();
+        openBookDetail(bookId);
+        showToast('Primary cover updated', 'ok');
+      } catch (e) { showToast(e.message, 'err'); }
+    }
+
+    async function splitPhoto(bookId, photoId) {
+      if (!confirm('Split this photo off into its own separate cataloged book?')) return;
+      try {
+        showToast('Splitting and scanning photo...', 'ok');
+        const res = await api(`/api/books/${bookId}/split-photo`, { method: 'POST', body: JSON.stringify({ photo_id: photoId }) });
+        STATE.data = res.bootstrap;
+        renderAll();
+        openBookDetail(res.new_book.book_id);
+        showToast(`Created separate book: ${res.new_book.title}`, 'ok');
+      } catch (e) { showToast(e.message, 'err'); }
+    }
+
+    async function attachExtraPhoto(bookId, inputEl) {
+      const f = inputEl.files?.[0];
+      if (!f) return;
+      const dataUrl = await fileToJpegDataUrl(f);
+      try {
+        const res = await api(`/api/books/${bookId}/photos`, { method: 'POST', body: JSON.stringify({ data_url: dataUrl, photo_role: 'detail' }) });
+        STATE.data = res.bootstrap;
+        renderAll();
+        openBookDetail(bookId);
+        showToast('Photo attached to volume', 'ok');
+      } catch (e) { showToast(e.message, 'err'); }
+    }
+
+    async function mergeIntoBook(targetId) {
+      const srcId = document.getElementById('mergeSourceSel')?.value;
+      if (!srcId) return;
+      if (!confirm('Merge all photos & annotations from the selected book into this volume? (A pre-merge snapshot will be saved first.)')) return;
+      try {
+        const res = await api(`/api/books/${targetId}/merge`, { method: 'POST', body: JSON.stringify({ source_book_id: srcId }) });
+        STATE.data = res.bootstrap;
+        renderAll();
+        openBookDetail(targetId);
+        showToast('Volumes merged safely', 'ok');
+      } catch (e) { showToast(e.message, 'err'); }
+    }
+
+    // Snapshots UI
+    async function openSnapshotsModal() {
+      openModal('snapModal');
+      await refreshSnapshotsList();
+    }
+
+    async function refreshSnapshotsList() {
+      const box = document.getElementById('snapListContainer');
+      box.innerHTML = '<div class="mono" style="font-size:0.76rem;color:var(--muted);">Loading verified snapshots...</div>';
+      try {
+        const res = await api('/api/snapshots');
+        const snaps = res.snapshots || [];
+        if (!snaps.length) {
+          box.innerHTML = '<div style="font-size:0.80rem;color:var(--muted);">No snapshots recorded yet.</div>';
+          return;
+        }
+        box.innerHTML = snaps.map(s => `
+          <div class="snap-item" id="snap_${esc(s.id)}">
+            <div class="snap-top">
+              <div>
+                <strong style="font-size:0.88rem;color:var(--text);">${esc(s.label)}</strong>
+                <div class="mono" style="font-size:0.66rem;color:var(--muted);margin-top:2px;">
+                  ${esc(s.id)} &bull; ${esc((s.created_at || '').replace('T', ' ').slice(0, 19))} UTC &bull; SHA-256: ${esc((s.sha256 || '').slice(0, 12))}&hellip;
+                </div>
+              </div>
+              <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+                <span class="pill ${s.trigger === 'manual' ? 'gold' : s.trigger === 'baseline' ? 'cyan' : 'ok'}">${esc(s.trigger.toUpperCase())}</span>
+                <span class="pill">${s.book_count} books • ${s.annotation_count} notes</span>
+              </div>
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;">
+              <button class="btn btn-sm" onclick="previewSnapDiff('${esc(s.id)}')">PREVIEW DIFF</button>
+              <a class="btn btn-sm btn-cyan" href="/api/snapshots/${esc(s.id)}/download" download>DOWNLOAD .ZIP</a>
+              <button class="btn btn-sm btn-gold" onclick="restoreSnap('${esc(s.id)}')">&#8634; RESTORE REVISION</button>
+            </div>
+            <div class="diff-box" id="diff_${esc(s.id)}" style="display:none;"></div>
+          </div>
+        `).join('');
+      } catch (e) { box.innerHTML = `<div style="color:var(--rose);">${esc(e.message)}</div>`; }
+    }
+
+    async function previewSnapDiff(snapId) {
+      const el = document.getElementById(`diff_${snapId}`);
+      el.style.display = 'block';
+      el.textContent = 'Computing diff against live database...';
+      try {
+        const res = await api(`/api/snapshots/${snapId}/diff`);
+        const d = res.diff;
+        el.innerHTML = `
+          <div><strong>Live:</strong> ${d.live_book_count} books &rarr; <strong>Snapshot:</strong> ${d.snapshot_book_count} books (Annotation delta: ${d.annotation_delta >= 0 ? '+' : ''}${d.annotation_delta})</div>
+          <div style="color:var(--emerald);margin-top:4px;">+ Would restore (${d.would_restore_books.length}): ${d.would_restore_books.map(x => esc(x.title)).join(', ') || 'none'}</div>
+          <div style="color:var(--rose);margin-top:2px;">- Would remove newer (${d.would_remove_books.length}): ${d.would_remove_books.map(x => esc(x.title)).join(', ') || 'none'}</div>
+          <div style="color:var(--gold);margin-top:2px;">~ Modified (${d.modified_books.length}): ${d.modified_books.map(x => `${esc(x.title)} [${x.changed_fields.join(',')}]`).join('; ') || 'none'}</div>
+        `;
+      } catch (e) { el.textContent = 'Error: ' + e.message; }
+    }
+
+    async function restoreSnap(snapId) {
+      if (!confirm(`Restore revision ${snapId}? A pre-restore safety snapshot of your current live library will be created automatically first.`)) return;
+      try {
+        const res = await api(`/api/snapshots/${snapId}/restore`, { method: 'POST', body: '{}' });
+        STATE.data = res.bootstrap;
+        renderAll();
+        await refreshSnapshotsList();
+        showToast(`Restored ${snapId} (safety backup: ${res.restore.safety_snapshot_id})`, 'ok');
+      } catch (e) { showToast(e.message, 'err'); }
+    }
+
+    // Export
+    function triggerExport(fmt) {
+      const scope = document.querySelector('input[name="exportScope"]:checked')?.value || 'all';
+      const params = new URLSearchParams({ format: fmt });
+      if (scope === 'filtered') {
+        if (STATE.search.trim()) params.set('q', STATE.search.trim());
+        if (STATE.specialty) params.set('specialty', STATE.specialty);
+        if (STATE.role) params.set('role', STATE.role);
+        if (STATE.annotatedOnly) params.set('annotated', '1');
+      }
+      window.location.href = `/api/export?${params.toString()}`;
+      showToast(`Preparing ${fmt.toUpperCase()} download...`, 'ok');
+    }
+
+    // Custom Pairing Modal
+    function openPinPairingModal() {
+      const books = STATE.data?.books || [];
+      if (books.length < 2) return showToast('Add at least 2 books to pin a companion pairing', 'err');
+      const opts = books.map(b => `<option value="${b.id}">${esc(b.title)} (${b.publication_year || 'n/d'})</option>`).join('');
+      document.getElementById('pairBookA').innerHTML = opts;
+      document.getElementById('pairBookB').innerHTML = opts;
+      if (books.length >= 2) document.getElementById('pairBookB').selectedIndex = 1;
+      document.getElementById('pairReasonInput').value = '';
+      openModal('pairModal');
+    }
+
+    async function unpinPairing(pairId) {
+      try {
+        const res = await api(`/api/pairings/${pairId}`, { method: 'DELETE' });
+        STATE.data = res.bootstrap;
+        renderAll();
+        showToast('Manual pairing removed', 'ok');
+      } catch (e) { showToast(e.message, 'err'); }
+    }
+
+    function setGroupingLens(lens) {
+      STATE.groupingLens = lens;
+      localStorage.setItem('pbc_lens', lens);
+      renderViewport();
+    }
+
+    function switchAddTab(tab) {
+      document.getElementById('tabUploadPhoto').classList.toggle('active', tab === 'photo');
+      document.getElementById('tabLookupIsbn').classList.toggle('active', tab === 'isbn');
+      document.getElementById('addPhotoPane').style.display = tab === 'photo' ? 'block' : 'none';
+      document.getElementById('addIsbnPane').style.display = tab === 'isbn' ? 'block' : 'none';
+    }
+
+    async function fileToJpegDataUrl(file) {
+      return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onerror = reject;
+        reader.onload = () => {
+          const img = new Image();
+          img.onerror = () => resolve(reader.result);
+          img.onload = () => {
+            const maxDim = 1600;
+            let w = img.width, h = img.height;
+            if (w > maxDim || h > maxDim) {
+              const s = maxDim / Math.max(w, h);
+              w = Math.round(w * s);
+              h = Math.round(h * s);
+            }
+            const c = document.createElement('canvas');
+            c.width = w; c.height = h;
+            c.getContext('2d').drawImage(img, 0, 0, w, h);
+            resolve(c.toDataURL('image/jpeg', 0.88));
+          };
+          img.src = reader.result;
+        };
+        reader.readAsDataURL(file);
+      });
+    }
+
+    async function handleSelectedFiles(files) {
+      for (const f of Array.from(files || []).slice(0, 16)) {
+        const dataUrl = await fileToJpegDataUrl(f);
+        STATE.uploadQueue.push({ filename: f.name, data_url: dataUrl });
+      }
+      renderUploadPreviews();
+    }
+
+    function renderUploadPreviews() {
+      const box = document.getElementById('uploadPreviews');
+      box.innerHTML = STATE.uploadQueue.map(u => `<img src="${u.data_url}" title="${esc(u.filename)}">`).join('');
+      document.getElementById('btnSubmitPhotos').disabled = STATE.uploadQueue.length === 0;
+    }
+
+    function clearFilters() {
+      STATE.search = '';
+      STATE.specialty = '';
+      STATE.role = '';
+      STATE.annotatedOnly = false;
+      document.getElementById('searchInput').value = '';
+      renderAll();
+    }
+
+    function renderAll() {
+      document.querySelectorAll('.style-tab').forEach(btn => {
+        btn.classList.toggle('active', btn.dataset.view === STATE.view);
+      });
+      renderHUD();
+      renderStats();
+      renderViewport();
+    }
+
+    async function loadBootstrap() {
+      try {
+        STATE.data = await api('/api/bootstrap');
+        renderAll();
+      } catch (e) {
+        showToast('Failed loading library: ' + e.message, 'err');
+      }
+    }
+
+    // Wire Event Listeners
+    document.getElementById('styleTabs').addEventListener('click', e => {
+      const btn = e.target.closest('.style-tab');
+      if (!btn) return;
+      STATE.view = btn.dataset.view;
+      localStorage.setItem('pbc_view', STATE.view);
+      renderAll();
+    });
+
+    document.getElementById('btnTheme').addEventListener('click', () => {
+      STATE.theme = STATE.theme === 'dark' ? 'parchment' : 'dark';
+      applyTheme();
+    });
+
+    document.getElementById('btnToggleStats').addEventListener('click', () => {
+      STATE.statsOpen = !STATE.statsOpen;
+      localStorage.setItem('pbc_stats', STATE.statsOpen ? '1' : '0');
+      renderStats();
+    });
+
+    document.getElementById('btnAlbumSettings').addEventListener('click', () => {
+      document.getElementById('albumBar').classList.toggle('hidden');
+    });
+    document.getElementById('btnCloseAlbumBar').addEventListener('click', () => {
+      STATE._albumBarDismissed = true;
+      document.getElementById('albumBar').classList.add('hidden');
+    });
+
+    document.getElementById('btnSaveAlbumUrl').addEventListener('click', async () => {
+      const url = document.getElementById('albumUrlInput').value.trim();
+      const btn = document.getElementById('btnSaveAlbumUrl');
+      btn.disabled = true;
+      btn.textContent = 'VERIFYING...';
+      try {
+        const res = await api('/api/config/album', { method: 'POST', body: JSON.stringify({ album_url: url }) });
+        if (res.bootstrap) STATE.data = res.bootstrap;
+        else await loadBootstrap();
+        STATE._albumBarDismissed = true;
+        document.getElementById('albumBar').classList.add('hidden');
+        renderAll();
+        showToast(url ? `Connected Google Photos album '${res.config.album_title}' (${res.config.album_photo_count} photos)` : 'Album disconnected', 'ok');
+      } catch (e) {
+        showToast(e.message, 'err');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'CONNECT & AUTO-SYNC';
+      }
+    });
+
+    document.getElementById('btnSyncNow').addEventListener('click', async () => {
+      if (!STATE.data?.album_status?.connected) {
+        document.getElementById('albumBar').classList.remove('hidden');
+        document.getElementById('albumUrlInput').focus();
+        return showToast("Paste your Google Photos shared album link first", 'err');
+      }
+      const btn = document.getElementById('btnSyncNow');
+      btn.disabled = true;
+      btn.textContent = 'SYNCING...';
+      try {
+        const res = await api('/api/album/sync', { method: 'POST', body: '{}' });
+        STATE.data = res.bootstrap;
+        renderAll();
+        const created = res.sync?.created || 0;
+        showToast(created ? `Synced & cataloged +${created} new volume(s)!` : `Album up to date (${res.sync?.album_photo_count ?? 0} photos)`, 'ok');
+      } catch (e) {
+        showToast(e.message, 'err');
+      } finally {
+        btn.disabled = false;
+        btn.innerHTML = '&#8635; SYNC';
+      }
+    });
+
+    document.getElementById('btnAddBooks').addEventListener('click', () => {
+      STATE.uploadQueue = [];
+      renderUploadPreviews();
+      openModal('addModal');
+    });
+
+    const dz = document.getElementById('photoDropzone');
+    const fi = document.getElementById('photoFileInput');
+    dz.addEventListener('click', () => fi.click());
+    fi.addEventListener('change', e => handleSelectedFiles(e.target.files));
+    dz.addEventListener('dragover', e => { e.preventDefault(); dz.classList.add('dragover'); });
+    dz.addEventListener('dragleave', () => dz.classList.remove('dragover'));
+    dz.addEventListener('drop', e => { e.preventDefault(); dz.classList.remove('dragover'); handleSelectedFiles(e.dataTransfer.files); });
+
+    document.getElementById('btnSubmitPhotos').addEventListener('click', async () => {
+      if (!STATE.uploadQueue.length) return;
+      const btn = document.getElementById('btnSubmitPhotos');
+      btn.disabled = true;
+      btn.textContent = 'SCANNING COVER & ISBN...';
+      try {
+        const res = await api('/api/books/upload', {
+          method: 'POST',
+          body: JSON.stringify({
+            images: STATE.uploadQueue,
+            group_mode: document.getElementById('uploadGroupMode').value,
+            custom_group: document.getElementById('uploadCustomGroup').value.trim(),
+          }),
+        });
+        STATE.data = res.bootstrap;
+        STATE.uploadQueue = [];
+        closeModal('addModal');
+        renderAll();
+        showToast(`Cataloged ${res.created.length} volume(s) & saved snapshot!`, 'ok');
+      } catch (e) {
+        showToast(e.message, 'err');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'SCAN & CATALOG PHOTOS';
+      }
+    });
+
+    document.getElementById('btnSubmitIsbn').addEventListener('click', async () => {
+      const q = document.getElementById('isbnQueryInput').value.trim();
+      if (!q) return showToast('Enter an ISBN or title', 'err');
+      const btn = document.getElementById('btnSubmitIsbn');
+      btn.disabled = true;
+      btn.textContent = 'LOOKING UP...';
+      try {
+        const res = await api('/api/books/isbn', {
+          method: 'POST',
+          body: JSON.stringify({ query: q, custom_group: document.getElementById('isbnCustomGroup').value.trim() }),
+        });
+        STATE.data = res.bootstrap;
+        document.getElementById('isbnQueryInput').value = '';
+        closeModal('addModal');
+        renderAll();
+        showToast(`Cataloged '${res.created.title}'`, 'ok');
+      } catch (e) {
+        showToast(e.message, 'err');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'LOOKUP & CATALOG';
+      }
+    });
+
+    document.getElementById('btnSnapshots').addEventListener('click', openSnapshotsModal);
+    document.getElementById('btnCreateSnapshot').addEventListener('click', async () => {
+      const label = document.getElementById('snapLabelInput').value.trim();
+      try {
+        await api('/api/snapshots', { method: 'POST', body: JSON.stringify({ label }) });
+        document.getElementById('snapLabelInput').value = '';
+        await refreshSnapshotsList();
+        await loadBootstrap();
+        showToast('Checkpoint snapshot created & SHA-256 verified', 'ok');
+      } catch (e) { showToast(e.message, 'err'); }
+    });
+
+    document.getElementById('btnExport').addEventListener('click', () => openModal('exportModal'));
+
+    document.getElementById('btnSavePairing').addEventListener('click', async () => {
+      const book_a_id = document.getElementById('pairBookA').value;
+      const book_b_id = document.getElementById('pairBookB').value;
+      const reason = document.getElementById('pairReasonInput').value.trim() || 'Curated companion pairing';
+      try {
+        const res = await api('/api/pairings', { method: 'POST', body: JSON.stringify({ book_a_id, book_b_id, reason }) });
+        STATE.data = res.bootstrap;
+        closeModal('pairModal');
+        renderAll();
+        showToast('Companion pairing pinned!', 'ok');
+      } catch (e) { showToast(e.message, 'err'); }
+    });
+
+    document.getElementById('btnRescanBook').addEventListener('click', async () => {
+      if (!STATE.activeBookId) return;
+      const btn = document.getElementById('btnRescanBook');
+      btn.disabled = true;
+      btn.textContent = 'RE-SCANNING...';
+      try {
+        const res = await api(`/api/books/${STATE.activeBookId}/rescan`, { method: 'POST', body: '{}' });
+        STATE.data = res.bootstrap;
+        renderAll();
+        openBookDetail(STATE.activeBookId);
+        showToast('Re-scanned cover & ISBN (annotations preserved)', 'ok');
+      } catch (e) { showToast(e.message, 'err'); }
+      finally { btn.disabled = false; btn.innerHTML = '&#8635; RE-SCAN AI'; }
+    });
+
+    document.getElementById('btnDeleteBook').addEventListener('click', async () => {
+      if (!STATE.activeBookId) return;
+      if (!confirm('Delete this book from the live catalog? (A pre-delete snapshot is saved automatically so you can restore it anytime.)')) return;
+      try {
+        const res = await api(`/api/books/${STATE.activeBookId}`, { method: 'DELETE' });
+        STATE.data = res.bootstrap;
+        STATE.activeBookId = null;
+        closeModal('bookModal');
+        renderAll();
+        showToast('Volume deleted (pre-delete snapshot saved)', 'ok');
+      } catch (e) { showToast(e.message, 'err'); }
+    });
+
+    document.getElementById('searchInput').addEventListener('input', e => { STATE.search = e.target.value; renderViewport(); renderHUD(); });
+    document.getElementById('filterSpecialty').addEventListener('change', e => { STATE.specialty = e.target.value; renderAll(); });
+    document.getElementById('filterRole').addEventListener('change', e => { STATE.role = e.target.value; renderAll(); });
+    document.getElementById('filterAnnotated').addEventListener('click', () => { STATE.annotatedOnly = !STATE.annotatedOnly; renderAll(); });
+    document.getElementById('sortOrder').addEventListener('change', e => { STATE.sort = e.target.value; renderViewport(); });
+    document.getElementById('btnClearFilters').addEventListener('click', clearFilters);
+
+    document.querySelectorAll('.modal-backdrop').forEach(el => {
+      el.addEventListener('click', e => { if (e.target === el) el.classList.remove('open'); });
+    });
+
+    applyTheme();
+    loadBootstrap();
+    // Gentle background UI refresh every 60s when idle
+    setInterval(() => {
+      if (!document.querySelector('.modal-backdrop.open')) loadBootstrap();
+    }, 60000);
+  </script>
+</body>
+</html>

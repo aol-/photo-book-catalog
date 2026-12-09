@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#061410"/>
+      <stop offset="100%" stop-color="#0a241b"/>
+    </linearGradient>
+    <linearGradient id="leaf" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#34d399"/>
+      <stop offset="100%" stop-color="#059669"/>
+    </linearGradient>
+    <linearGradient id="gold" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#fcd34d"/>
+      <stop offset="100%" stop-color="#d97706"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="url(#bg)" stroke="#10b981" stroke-opacity="0.45" stroke-width="2"/>
+  <!-- Open botanical folio -->
+  <path d="M12 43 C19 39, 27 39, 32 43 C37 39, 45 39, 52 43 L52 50 C45 46, 37 46, 32 50 C27 46, 19 46, 12 50 Z" fill="url(#gold)" fill-opacity="0.9"/>
+  <path d="M14 26 C20 23, 27 23, 32 27 L32 42 C27 38, 20 38, 14 41 Z" fill="#0f2e24" stroke="#34d399" stroke-width="1.6"/>
+  <path d="M50 26 C44 23, 37 23, 32 27 L32 42 C37 38, 44 38, 50 41 Z" fill="#0d261e" stroke="#34d399" stroke-width="1.6"/>
+  <!-- Botanical leaf rising from spine -->
+  <path d="M32 34 C32 21, 41 13, 49 12 C48 21, 41 29, 32 34 Z" fill="url(#leaf)"/>
+  <path d="M32 34 C32 23, 24 16, 17 15 C18 23, 24 29, 32 34 Z" fill="#10b981" fill-opacity="0.72"/>
+  <path d="M32 43 L32 18" stroke="#ecfdf5" stroke-width="1.5" stroke-linecap="round" stroke-opacity="0.85"/>
+</svg>
