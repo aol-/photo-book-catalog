@@ -315,7 +315,8 @@ class TestPhotoBookInventory(unittest.TestCase):
             "reviewer_name": "Elena",
             "category": "groupings",
             "sentiment": "suggestion",
-            "view_context": "shelf",
+            "headline": "Add USDA hardiness zone filter to shelf view",
+            "view_context": "Botanical Shelf • Parchment",
             "book_title": "Japanese Maples",
             "message": "Love the Botanical Shelf — could we filter by USDA hardiness zone too?",
             "created_at": server.now_iso(),
@@ -326,8 +327,30 @@ class TestPhotoBookInventory(unittest.TestCase):
         self.assertTrue(ok)
         self.assertEqual(captured["url"], "https://discord.com/api/webhooks/mock/token")
         self.assertEqual(captured["ua"], "DiscordBot (PhotoBookCatalog, 1.1)")
-        self.assertEqual(captured["body"]["embeds"][0]["title"], "[Suggestion] Groupings & Pairings")
+        self.assertEqual(captured["body"]["embeds"][0]["title"], "Add USDA hardiness zone filter to shelf view")
         self.assertIn("USDA hardiness zone", captured["body"]["embeds"][0]["description"])
+
+    def test_feedback_heuristic_triage_and_minimal_ui_contract(self) -> None:
+        t_praise = server.heuristic_triage_feedback("Love the Parchment color scheme, looks clean and warm!")
+        self.assertEqual(t_praise["sentiment"], "praise")
+        self.assertEqual(t_praise["category"], "design_ui")
+
+        t_issue = server.heuristic_triage_feedback("The cover photo looks cut off and broken on mobile")
+        self.assertEqual(t_issue["sentiment"], "issue")
+
+        t_grp = server.heuristic_triage_feedback("Could we pair conifer books by specialty cluster?")
+        self.assertEqual(t_grp["sentiment"], "suggestion")
+        self.assertEqual(t_grp["category"], "groupings")
+
+        # Verify index.html feedback panel has ONLY Reviewer Name & Feedback inputs (zero <select> dropdowns)
+        idx_path = Path(__file__).resolve().parent / "index.html"
+        html = idx_path.read_text(encoding="utf-8")
+        panel_start = html.index('id="feedbackPanel"')
+        panel_end = html.index('id="feedbackCallout"')
+        panel_html = html[panel_start:panel_end]
+        self.assertIn('id="fbName"', panel_html)
+        self.assertIn('id="fbMessage"', panel_html)
+        self.assertNotIn("<select", panel_html)
 
 
 if __name__ == "__main__":

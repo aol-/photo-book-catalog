@@ -3181,6 +3181,74 @@ def is_discord_configured() -> bool:
     return bool(webhook_url or (bot_token and channel_id))
 
 
+def heuristic_triage_feedback(message: str) -> dict[str, str]:
+    """Deterministic zero-latency classifier for reviewer feedback when no manual dropdowns exist."""
+    low = (message or "").lower()
+    if any(k in low for k in ("broken", "bug", "error", "crash", "doesn't work", "didn't work", "won't", "missing image", "overlap", "cut off", "wrong isbn", "issue")):
+        sentiment = "issue"
+    elif any(k in low for k in ("love", "great", "awesome", "beautiful", "fantastic", "clean", "nice", "well done", "looks good", "looks great", "impressed")) and not any(
+        k in low for k in ("but ", "however", "could ", "should ", "would be nice", "wish ", "maybe ")
+    ):
+        sentiment = "praise"
+    else:
+        sentiment = "suggestion"
+
+    if any(k in low for k in ("group", "pair", "cluster", "taxon", "specialty", "shelf", "category", "tag")):
+        category = "groupings"
+    elif any(k in low for k in ("color", "parchment", "dark", "theme", "font", "layout", "style", "gallery", "ledger", "dossier", "mobile", "spacing", "button")):
+        category = "design_ui"
+    elif any(k in low for k in ("isbn", "cover", "photo", "author", "title", "description", "annotation", "edition", "scan")):
+        category = "catalog_data"
+    elif any(k in low for k in ("export", "excel", "xlsx", "pdf", "csv", "snapshot", "backup", "search", "filter", "add ", "feature")):
+        category = "feature_idea"
+    else:
+        category = "general"
+
+    first_line = re.sub(r"\s+", " ", (message or "").strip().splitlines()[0] if (message or "").strip() else "")
+    headline = (first_line[:68].rstrip(" .,;:") + "...") if len(first_line) > 70 else first_line
+    return {"sentiment": sentiment, "category": category, "headline": headline}
+
+
+def auto_triage_feedback(message: str) -> dict[str, str]:
+    """Uses fast Gemini classification when configured, falling back cleanly to heuristic_triage_feedback."""
+    base = heuristic_triage_feedback(message)
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not api_key or len((message or "").strip()) < 8:
+        return base
+
+    prompt = (
+        "Classify this reviewer feedback for a photo-centric book inventory webpage.\n"
+        f"Feedback: {message[:1200]}\n\n"
+        "Return ONLY valid JSON with keys:\n"
+        '{"sentiment": "praise|suggestion|issue", '
+        '"category": "general|design_ui|groupings|catalog_data|feature_idea", '
+        '"headline": "Crisp 5-9 word title summarizing the core point"}'
+    )
+    payload = {
+        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+        "generationConfig": {"temperature": 0.1, "responseMimeType": "application/json"},
+    }
+    for model in ("models/gemini-3.1-flash-lite", "models/gemini-3-flash-preview"):
+        ep = f"https://generativelanguage.googleapis.com/v1beta/{model}:generateContent?key={api_key}"
+        try:
+            _, _, resp = http_json("POST", ep, headers={"Content-Type": "application/json"}, body=payload, timeout=6)
+            txt = resp["candidates"][0]["content"]["parts"][0]["text"].strip()
+            txt = re.sub(r"^```(?:json)?\s*|\s*```$", "", txt, flags=re.S).strip()
+            parsed = json.loads(txt)
+            if isinstance(parsed, dict):
+                sent = str(parsed.get("sentiment") or "").strip().lower()
+                cat = str(parsed.get("category") or "").strip().lower()
+                hl = str(parsed.get("headline") or "").strip()[:90]
+                return {
+                    "sentiment": sent if sent in VALID_FEEDBACK_SENTIMENTS else base["sentiment"],
+                    "category": cat if cat in VALID_FEEDBACK_CATEGORIES else base["category"],
+                    "headline": hl or base["headline"],
+                }
+        except Exception:
+            continue
+    return base
+
+
 def send_feedback_to_discord(fb_item: dict[str, Any]) -> bool:
     """Relays a submitted reviewer feedback entry to Discord via webhook or bot channel token."""
     webhook_url = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
@@ -3196,24 +3264,27 @@ def send_feedback_to_discord(fb_item: dict[str, Any]) -> bool:
         "issue": (0xE11D48, "Issue"),
     }
     category_meta = {
-        "general": "General Impression",
+        "general": "General Feedback",
         "design_ui": "Visual Styles & Theme",
         "groupings": "Groupings & Pairings",
         "catalog_data": "Book Metadata / Photos",
-        "feature_idea": "Exports & Feature Idea",
+        "feature_idea": "Exports & Features",
     }
     color, sent_label = sentiment_meta.get(str(fb_item.get("sentiment") or "suggestion"), (0xD97706, "Suggestion"))
-    cat_label = category_meta.get(str(fb_item.get("category") or "general"), "General Impression")
+    cat_label = category_meta.get(str(fb_item.get("category") or "general"), "General Feedback")
     reviewer = str(fb_item.get("reviewer_name") or "Guest Reviewer").strip() or "Guest Reviewer"
     view_ctx = str(fb_item.get("view_context") or "default").strip() or "default"
+    headline = str(fb_item.get("headline") or "").strip()
+    embed_title = f"{headline}" if headline else f"Feedback from {reviewer}"
 
     embed: dict[str, Any] = {
-        "title": f"[{sent_label}] {cat_label}"[:256],
+        "title": embed_title[:256],
         "description": str(fb_item.get("message") or "")[:3500],
         "color": color,
         "fields": [
             {"name": "Reviewer", "value": reviewer[:100], "inline": True},
-            {"name": "Active View", "value": view_ctx[:64], "inline": True},
+            {"name": "Auto-Tag", "value": f"{sent_label} • {cat_label}", "inline": True},
+            {"name": "Viewing", "value": view_ctx[:120], "inline": False},
         ],
         "footer": {"text": f"{COLLECTION_NAME} • {fb_item.get('id', '')}"},
         "timestamp": fb_item.get("created_at") or now_iso(),
@@ -3222,11 +3293,11 @@ def send_feedback_to_discord(fb_item: dict[str, Any]) -> bool:
         embed["url"] = app_url
     if fb_item.get("book_title"):
         embed["fields"].append(
-            {"name": "Referenced Volume", "value": str(fb_item["book_title"])[:256], "inline": False}
+            {"name": "Open Volume", "value": str(fb_item["book_title"])[:256], "inline": False}
         )
 
     payload: dict[str, Any] = {
-        "content": f"**New `{COLLECTION_NAME}` Review Feedback** from **{reviewer}**",
+        "content": f"**New `{COLLECTION_NAME}` Feedback** from **{reviewer}**",
         "embeds": [embed],
     }
     if webhook_url:
@@ -3272,14 +3343,27 @@ def send_feedback_to_discord(fb_item: dict[str, Any]) -> bool:
 
 
 def dispatch_feedback_to_discord_async(fb_item: dict[str, Any]) -> None:
-    if not is_discord_configured():
-        return
-
     def _worker() -> None:
         try:
-            send_feedback_to_discord(fb_item)
+            enriched = dict(fb_item)
+            triage = auto_triage_feedback(str(enriched.get("message") or ""))
+            enriched["sentiment"] = triage["sentiment"]
+            enriched["category"] = triage["category"]
+            enriched["headline"] = triage["headline"]
+            with DB_LOCK:
+                conn = get_db()
+                try:
+                    conn.execute(
+                        "UPDATE reviewer_feedback SET category = ?, sentiment = ? WHERE id = ?",
+                        (enriched["category"], enriched["sentiment"], enriched["id"]),
+                    )
+                    conn.commit()
+                finally:
+                    conn.close()
+            if is_discord_configured():
+                send_feedback_to_discord(enriched)
         except Exception as exc:
-            add_log(f"Discord async relay error: {exc}", "warn")
+            add_log(f"Discord async triage/relay error: {exc}", "warn")
 
     threading.Thread(target=_worker, name="discord-feedback-relay", daemon=True).start()
 
@@ -3870,7 +3954,7 @@ class CatalogHandler(BaseHTTPRequestHandler):
                 sentiment = str(body.get("sentiment") or "suggestion").strip().lower()
                 if sentiment not in VALID_FEEDBACK_SENTIMENTS:
                     sentiment = "suggestion"
-                view_context = str(body.get("view_context") or "").strip()[:32]
+                view_context = str(body.get("view_context") or "").strip()[:120]
                 book_id = str(body.get("book_id") or "").strip()[:32]
                 book_title = ""
                 fb_id = make_id("fb")
