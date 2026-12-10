@@ -1,11 +1,11 @@
 <!DOCTYPE html>
-<html lang="en" data-theme="dark">
+<html lang="en" data-theme="parchment">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Photo Book Catalog // AI Vision & ISBN Library Vault</title>
   <meta name="robots" content="noindex, nofollow, noarchive">
-  <meta name="theme-color" content="#050b09">
+  <meta name="theme-color" content="#f4efe4" id="metaThemeColor">
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
   <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png">
   <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
@@ -508,16 +508,97 @@
     .lightbox.open { display: flex; }
     .lightbox img { max-width: 95vw; max-height: 92vh; border-radius: 8px; box-shadow: 0 20px 60px rgba(0,0,0,0.8); }
 
-    /* Toast */
+    /* Toast (centered bottom so it never overlaps the right-side feedback bubble) */
     .toast {
-      position: fixed; bottom: 20px; right: 20px; z-index: 1200;
+      position: fixed; bottom: 22px; left: 50%; z-index: 1200;
       padding: 10px 16px; border-radius: 8px; border: 1px solid var(--border-strong);
       background: var(--panel-elev); color: var(--text); font-family: var(--font-mono); font-size: 0.75rem;
-      box-shadow: var(--shadow); opacity: 0; transform: translateY(10px); transition: all 0.2s ease; pointer-events: none;
+      box-shadow: var(--shadow); opacity: 0; transform: translate(-50%, 10px); transition: all 0.2s ease; pointer-events: none;
     }
-    .toast.show { opacity: 1; transform: translateY(0); }
+    .toast.show { opacity: 1; transform: translate(-50%, 0); }
     .toast.err { border-color: var(--rose); color: var(--rose); }
     .toast.ok { border-color: var(--emerald); color: var(--emerald); }
+
+    /* Right-Side Reviewer Feedback Bubble & Non-Blocking Drawer */
+    .feedback-dock {
+      position: fixed; right: 18px; bottom: 24px; z-index: 950;
+      display: flex; flex-direction: column; align-items: flex-end; gap: 10px;
+      pointer-events: none;
+    }
+    .feedback-dock > * { pointer-events: auto; }
+    .feedback-callout {
+      position: relative; max-width: 270px; padding: 11px 30px 11px 13px;
+      border-radius: 12px 12px 4px 12px; border: 1px solid var(--border-strong);
+      background: var(--panel-elev); color: var(--text); box-shadow: var(--shadow);
+      cursor: pointer; transition: transform 0.16s ease, border-color 0.16s ease;
+    }
+    .feedback-callout:hover { transform: translateY(-2px); border-color: var(--emerald); }
+    .feedback-callout.hidden { display: none; }
+    .feedback-callout-title {
+      font-family: var(--font-mono); font-size: 0.70rem; font-weight: 700;
+      color: var(--emerald); letter-spacing: 0.04em; margin-bottom: 3px;
+    }
+    .feedback-callout-body { font-size: 0.76rem; color: var(--text-soft); line-height: 1.38; }
+    .feedback-callout-close {
+      position: absolute; top: 6px; right: 7px; border: none; background: transparent;
+      color: var(--muted); cursor: pointer; font-size: 0.80rem; line-height: 1; padding: 2px 4px;
+    }
+    .feedback-callout-close:hover { color: var(--text); }
+    .feedback-bubble-btn {
+      display: inline-flex; align-items: center; gap: 9px; padding: 11px 16px;
+      border-radius: 999px; border: 1.5px solid var(--emerald);
+      background: var(--emerald); color: #ffffff; cursor: pointer;
+      font-family: var(--font-mono); font-size: 0.76rem; font-weight: 700; letter-spacing: 0.03em;
+      box-shadow: 0 10px 26px rgba(15, 122, 83, 0.34); transition: all 0.18s ease;
+    }
+    html[data-theme="dark"] .feedback-bubble-btn {
+      color: #03130d; box-shadow: 0 10px 28px rgba(52, 211, 153, 0.28);
+    }
+    .feedback-bubble-btn:hover { transform: translateY(-2px) scale(1.02); filter: brightness(1.06); }
+    .feedback-count-pill {
+      padding: 2px 7px; border-radius: 999px; font-size: 0.68rem; font-weight: 800;
+      background: rgba(0, 0, 0, 0.22); color: inherit;
+    }
+    .feedback-panel {
+      width: min(392px, calc(100vw - 28px)); max-height: min(620px, calc(100vh - 96px));
+      border: 1px solid var(--border-strong); border-radius: 13px; background: var(--panel-elev);
+      box-shadow: 0 18px 48px rgba(0, 0, 0, 0.28); display: none; flex-direction: column; overflow: hidden;
+    }
+    .feedback-panel.open { display: flex; }
+    .feedback-panel-hdr {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      padding: 11px 14px; border-bottom: 1px solid var(--border); background: var(--panel-soft);
+    }
+    .feedback-panel-hdr h3 {
+      font-family: var(--font-mono); font-size: 0.78rem; color: var(--emerald); letter-spacing: 0.04em;
+    }
+    .feedback-tabs {
+      display: flex; gap: 6px; padding: 8px 14px; border-bottom: 1px solid var(--border); background: var(--panel);
+    }
+    .feedback-tab {
+      flex: 1; font-family: var(--font-mono); font-size: 0.69rem; font-weight: 700; cursor: pointer;
+      padding: 6px 8px; border-radius: 6px; border: 1px solid var(--border);
+      background: var(--panel-soft); color: var(--text-soft); text-align: center;
+    }
+    .feedback-tab.active { border-color: var(--emerald); color: var(--emerald); background: var(--emerald-dim); }
+    .feedback-panel-body { padding: 13px 14px; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; }
+    .sentiment-row { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+    .sent-chip {
+      font-family: var(--font-mono); font-size: 0.67rem; font-weight: 600; cursor: pointer;
+      padding: 6px 6px; border-radius: 7px; border: 1px solid var(--border);
+      background: var(--panel-soft); color: var(--text-soft); text-align: center;
+    }
+    .sent-chip.active { border-color: var(--emerald); color: var(--emerald); background: var(--emerald-dim); }
+    .sent-chip[data-sent="issue"].active { border-color: var(--rose); color: var(--rose); background: var(--rose-dim); }
+    .sent-chip[data-sent="suggestion"].active { border-color: var(--gold); color: var(--gold); background: var(--gold-dim); }
+    .fb-note-card {
+      border: 1px solid var(--border); border-radius: 8px; background: var(--panel-soft);
+      padding: 10px 11px; display: flex; flex-direction: column; gap: 5px;
+    }
+    .fb-note-card.resolved { opacity: 0.68; }
+    .fb-note-top { display: flex; justify-content: space-between; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .fb-note-msg { font-size: 0.80rem; color: var(--text); white-space: pre-wrap; line-height: 1.44; }
+    @media (max-width: 640px) { .feedback-dock { right: 12px; bottom: 16px; } }
   </style>
 </head>
 <body>
@@ -764,6 +845,85 @@
     <img id="lightboxImg" src="" alt="Book photograph">
   </div>
 
+  <!-- Right-Side Floating Reviewer Feedback Bubble & Non-Blocking Panel -->
+  <aside class="feedback-dock" aria-label="Reviewer Feedback">
+    <div id="feedbackPanel" class="feedback-panel" role="dialog" aria-label="Share Review Feedback">
+      <div class="feedback-panel-hdr">
+        <h3>&#128172; REVIEWER FEEDBACK</h3>
+        <button class="btn btn-sm" id="btnCloseFeedback" title="Minimize feedback panel">&#10005;</button>
+      </div>
+      <div class="feedback-tabs">
+        <button class="feedback-tab active" id="fbTabCompose" onclick="switchFeedbackTab('compose')">Leave Input</button>
+        <button class="feedback-tab" id="fbTabList" onclick="switchFeedbackTab('list')">Notes (<span id="fbTabCount">0</span>)</button>
+      </div>
+      <div id="fbComposePane" class="feedback-panel-body">
+        <div style="font-size:0.76rem;color:var(--text-soft);">
+          Reviewing the library? Browse any visual style on the left and drop your suggestions, layout thoughts, or grouping notes right here.
+        </div>
+        <div>
+          <label class="field-lbl">Your Name or Initials (optional)</label>
+          <input type="text" id="fbName" style="width:100%;" maxlength="64" placeholder="Guest Reviewer">
+        </div>
+        <div>
+          <label class="field-lbl">Type of Input</label>
+          <div class="sentiment-row" id="fbSentimentRow">
+            <button type="button" class="sent-chip" data-sent="praise">&#128077; Looks Great</button>
+            <button type="button" class="sent-chip active" data-sent="suggestion">&#128161; Suggestion</button>
+            <button type="button" class="sent-chip" data-sent="issue">&#128295; Issue</button>
+          </div>
+        </div>
+        <div style="display:grid;grid-template-columns:1fr auto;gap:8px;align-items:end;">
+          <div>
+            <label class="field-lbl">Area</label>
+            <select id="fbCategory" style="width:100%;font-size:0.78rem;">
+              <option value="general">General Impression</option>
+              <option value="design_ui">Visual Styles &amp; Theme</option>
+              <option value="groupings">Groupings &amp; Pairings</option>
+              <option value="catalog_data">Book Metadata / Photos</option>
+              <option value="feature_idea">Exports &amp; Feature Idea</option>
+            </select>
+          </div>
+          <span class="pill ok" id="fbViewTag" style="margin-bottom:4px;">VIEW: GALLERY</span>
+        </div>
+        <div>
+          <label class="field-lbl">About Specific Volume (optional)</label>
+          <select id="fbBookRef" style="width:100%;font-size:0.78rem;">
+            <option value="">General Page / Overall Layout</option>
+          </select>
+        </div>
+        <div>
+          <label class="field-lbl">Your Feedback</label>
+          <textarea id="fbMessage" maxlength="3000" placeholder="What works well, what could be clearer, or what would you change?"></textarea>
+        </div>
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+          <span class="mono" style="font-size:0.64rem;color:var(--muted);">Sent directly to curator</span>
+          <button class="btn btn-primary" id="btnSubmitFeedback">SEND FEEDBACK</button>
+        </div>
+      </div>
+      <div id="fbListPane" class="feedback-panel-body" style="display:none;">
+        <div id="fbNotesList" style="display:flex;flex-direction:column;gap:8px;"></div>
+        <div style="display:flex;justify-content:space-between;align-items:center;padding-top:8px;border-top:1px solid var(--border);margin-top:auto;">
+          <a class="btn btn-sm btn-cyan" href="/api/feedback/export?format=csv" download>&#11015; EXPORT .CSV</a>
+          <a class="btn btn-sm" href="/api/feedback/export?format=json" download>EXPORT .JSON</a>
+        </div>
+      </div>
+    </div>
+
+    <div id="feedbackCallout" class="feedback-callout">
+      <button type="button" class="feedback-callout-close" id="btnDismissCallout" title="Dismiss prompt">&times;</button>
+      <div class="feedback-callout-title">REVIEWING THIS CATALOG?</div>
+      <div class="feedback-callout-body">Have thoughts on the layout, styles, or book groupings? Click here to leave feedback &rarr;</div>
+    </div>
+
+    <button type="button" id="feedbackBubbleBtn" class="feedback-bubble-btn" aria-expanded="false">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/>
+      </svg>
+      <span>Feedback</span>
+      <span id="feedbackCountPill" class="feedback-count-pill" style="display:none;">0</span>
+    </button>
+  </aside>
+
   <div class="toast" id="toast"></div>
 
   <script>
@@ -772,7 +932,7 @@
       view: localStorage.getItem('pbc_view') || 'gallery',
       groupingLens: localStorage.getItem('pbc_lens') || 'pairings',
       statsOpen: localStorage.getItem('pbc_stats') !== '0',
-      theme: localStorage.getItem('pbc_theme') || 'dark',
+      theme: localStorage.getItem('pbc_theme_v2') || 'parchment',
       search: '',
       specialty: '',
       role: '',
@@ -780,6 +940,9 @@
       sort: 'newest',
       activeBookId: null,
       uploadQueue: [],
+      fbOpen: false,
+      fbTab: 'compose',
+      fbSentiment: 'suggestion',
     };
 
     const CHART_COLORS = ['#34d399', '#fbbf24', '#22d3ee', '#a78bfa', '#fb7185', '#60a5fa', '#f97316', '#4ade80'];
@@ -801,7 +964,8 @@
 
     function applyTheme() {
       document.documentElement.setAttribute('data-theme', STATE.theme);
-      localStorage.setItem('pbc_theme', STATE.theme);
+      const meta = document.getElementById('metaThemeColor');
+      if (meta) meta.setAttribute('content', STATE.theme === 'parchment' ? '#f4efe4' : '#050b09');
       document.getElementById('btnTheme').innerHTML = STATE.theme === 'dark' ? '&#9788; PARCHMENT' : '&#9790; OBSIDIAN';
     }
 
@@ -1766,6 +1930,121 @@
       renderAll();
     }
 
+    function renderFeedbackWidget() {
+      const fbList = STATE.data?.feedback || [];
+      const openCount = fbList.filter(f => f.status !== 'resolved').length;
+      const total = fbList.length;
+
+      const badge = document.getElementById('feedbackCountPill');
+      if (total > 0) {
+        badge.style.display = 'inline-block';
+        badge.textContent = String(openCount || total);
+      } else {
+        badge.style.display = 'none';
+      }
+      document.getElementById('fbTabCount').textContent = String(total);
+
+      const viewLabels = {
+        gallery: 'PHOTO GALLERY',
+        shelf: 'BOTANICAL SHELF',
+        groupings: 'GROUPINGS & PAIRINGS',
+        ledger: 'ARCHIVAL LEDGER',
+        dossier: 'CURATOR DOSSIER',
+      };
+      document.getElementById('fbViewTag').textContent = 'VIEW: ' + (viewLabels[STATE.view] || STATE.view.toUpperCase());
+
+      // Populate optional book reference selector
+      const sel = document.getElementById('fbBookRef');
+      const prevVal = sel.value || (STATE.activeBookId || '');
+      const books = STATE.data?.books || [];
+      sel.innerHTML = '<option value="">General Page / Overall Layout</option>' +
+        books.map(b => `<option value="${esc(b.id)}" ${prevVal === b.id ? 'selected' : ''}>${esc(b.title.slice(0, 56))}</option>`).join('');
+
+      // Hide callout if dismissed this session or panel is open
+      const callout = document.getElementById('feedbackCallout');
+      const dismissed = sessionStorage.getItem('pbc_fb_callout_hide') === '1';
+      callout.classList.toggle('hidden', STATE.fbOpen || dismissed);
+
+      // Render submitted reviewer feedback notes
+      const listEl = document.getElementById('fbNotesList');
+      if (!fbList.length) {
+        listEl.innerHTML = '<div style="font-size:0.78rem;color:var(--muted);padding:14px 4px;text-align:center;">No reviewer feedback submitted yet. Be the first to share input!</div>';
+      } else {
+        const sentIcons = { praise: '&#128077;', suggestion: '&#128161;', issue: '&#128295;' };
+        const catLabels = {
+          general: 'General',
+          design_ui: 'Visuals / Theme',
+          groupings: 'Groupings',
+          catalog_data: 'Metadata / Photos',
+          feature_idea: 'Feature Idea',
+        };
+        listEl.innerHTML = fbList.map(f => `
+          <div class="fb-note-card ${f.status === 'resolved' ? 'resolved' : ''}">
+            <div class="fb-note-top">
+              <strong style="font-size:0.78rem;color:var(--text);">${sentIcons[f.sentiment] || '&#128172;'} ${esc(f.reviewer_name)}</strong>
+              <span class="pill ${f.status === 'resolved' ? 'ok' : f.sentiment === 'issue' ? 'rose' : 'gold'}" style="font-size:0.60rem;padding:2px 7px;">
+                ${esc(catLabels[f.category] || f.category)}${f.status === 'resolved' ? ' • DONE' : ''}
+              </span>
+            </div>
+            <div class="fb-note-msg">${esc(f.message)}</div>
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;margin-top:2px;">
+              <span class="mono" style="font-size:0.62rem;color:var(--muted);">
+                ${esc((f.created_at || '').replace('T', ' ').slice(0, 16))} UTC${f.view_context ? ' • ' + esc(f.view_context) : ''}${f.book_title ? ' • ' + esc(f.book_title.slice(0, 26)) : ''}
+              </span>
+              <div style="display:flex;gap:4px;">
+                <button class="btn btn-sm" style="padding:2px 6px;font-size:0.60rem;" onclick="toggleFeedbackStatus('${esc(f.id)}','${f.status === 'resolved' ? 'open' : 'resolved'}')">${f.status === 'resolved' ? 'REOPEN' : '&#10003; DONE'}</button>
+                <button class="btn btn-sm btn-rose" style="padding:2px 6px;font-size:0.60rem;" onclick="deleteFeedbackItem('${esc(f.id)}')">&times;</button>
+              </div>
+            </div>
+          </div>
+        `).join('');
+      }
+    }
+
+    function toggleFeedbackPanel(forceOpen = null) {
+      STATE.fbOpen = forceOpen !== null ? forceOpen : !STATE.fbOpen;
+      const panel = document.getElementById('feedbackPanel');
+      const btn = document.getElementById('feedbackBubbleBtn');
+      panel.classList.toggle('open', STATE.fbOpen);
+      btn.setAttribute('aria-expanded', String(STATE.fbOpen));
+      if (STATE.fbOpen) {
+        sessionStorage.setItem('pbc_fb_callout_hide', '1');
+        const savedName = localStorage.getItem('pbc_reviewer_name') || '';
+        const nameEl = document.getElementById('fbName');
+        if (savedName && !nameEl.value) nameEl.value = savedName;
+        renderFeedbackWidget();
+        if (STATE.fbTab === 'compose') setTimeout(() => document.getElementById('fbMessage')?.focus(), 80);
+      } else {
+        renderFeedbackWidget();
+      }
+    }
+
+    function switchFeedbackTab(tab) {
+      STATE.fbTab = tab;
+      document.getElementById('fbTabCompose').classList.toggle('active', tab === 'compose');
+      document.getElementById('fbTabList').classList.toggle('active', tab === 'list');
+      document.getElementById('fbComposePane').style.display = tab === 'compose' ? 'flex' : 'none';
+      document.getElementById('fbListPane').style.display = tab === 'list' ? 'flex' : 'none';
+    }
+
+    async function toggleFeedbackStatus(fid, nextStatus) {
+      try {
+        const res = await api(`/api/feedback/${fid}`, { method: 'PATCH', body: JSON.stringify({ status: nextStatus }) });
+        STATE.data = res.bootstrap;
+        renderFeedbackWidget();
+      } catch (e) { showToast(e.message, 'err'); }
+    }
+
+    async function deleteFeedbackItem(fid) {
+      if (!confirm('Delete this feedback entry?')) return;
+      try {
+        const res = await api(`/api/feedback/${fid}`, { method: 'DELETE' });
+        STATE.data = res.bootstrap;
+        renderFeedbackWidget();
+        showToast('Feedback note removed', 'ok');
+      } catch (e) { showToast(e.message, 'err'); }
+    }
+
     function renderAll() {
       document.querySelectorAll('.style-tab').forEach(btn => {
         btn.classList.toggle('active', btn.dataset.view === STATE.view);
@@ -1773,6 +2052,7 @@
       renderHUD();
       renderStats();
       renderViewport();
+      renderFeedbackWidget();
     }
 
     async function loadBootstrap() {
@@ -1795,7 +2075,59 @@
 
     document.getElementById('btnTheme').addEventListener('click', () => {
       STATE.theme = STATE.theme === 'dark' ? 'parchment' : 'dark';
+      localStorage.setItem('pbc_theme_v2', STATE.theme);
       applyTheme();
+    });
+
+    // Right-Side Reviewer Feedback Dock Listeners
+    document.getElementById('feedbackBubbleBtn').addEventListener('click', () => toggleFeedbackPanel());
+    document.getElementById('btnCloseFeedback').addEventListener('click', () => toggleFeedbackPanel(false));
+    document.getElementById('feedbackCallout').addEventListener('click', e => {
+      if (e.target.closest('#btnDismissCallout')) return;
+      toggleFeedbackPanel(true);
+    });
+    document.getElementById('btnDismissCallout').addEventListener('click', e => {
+      e.stopPropagation();
+      sessionStorage.setItem('pbc_fb_callout_hide', '1');
+      document.getElementById('feedbackCallout').classList.add('hidden');
+    });
+    document.getElementById('fbSentimentRow').addEventListener('click', e => {
+      const chip = e.target.closest('.sent-chip');
+      if (!chip) return;
+      STATE.fbSentiment = chip.dataset.sent;
+      document.querySelectorAll('#fbSentimentRow .sent-chip').forEach(c => c.classList.toggle('active', c === chip));
+    });
+    document.getElementById('btnSubmitFeedback').addEventListener('click', async () => {
+      const message = document.getElementById('fbMessage').value.trim();
+      if (!message) return showToast('Please enter your feedback note first', 'err');
+      const reviewer_name = document.getElementById('fbName').value.trim();
+      if (reviewer_name) localStorage.setItem('pbc_reviewer_name', reviewer_name);
+      const btn = document.getElementById('btnSubmitFeedback');
+      btn.disabled = true;
+      btn.textContent = 'SENDING...';
+      try {
+        const res = await api('/api/feedback', {
+          method: 'POST',
+          body: JSON.stringify({
+            reviewer_name: reviewer_name || 'Guest Reviewer',
+            category: document.getElementById('fbCategory').value,
+            sentiment: STATE.fbSentiment,
+            view_context: STATE.view,
+            book_id: document.getElementById('fbBookRef').value,
+            message,
+          }),
+        });
+        STATE.data = res.bootstrap;
+        document.getElementById('fbMessage').value = '';
+        renderFeedbackWidget();
+        switchFeedbackTab('list');
+        showToast('Thank you! Your feedback was saved.', 'ok');
+      } catch (e) {
+        showToast(e.message, 'err');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'SEND FEEDBACK';
+      }
     });
 
     document.getElementById('btnToggleStats').addEventListener('click', () => {

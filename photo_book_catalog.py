@@ -164,6 +164,23 @@ VALID_NOTE_TYPES = {
     "condition_note",
 }
 
+VALID_FEEDBACK_CATEGORIES = {
+    "general",
+    "design_ui",
+    "groupings",
+    "catalog_data",
+    "feature_idea",
+}
+
+VALID_FEEDBACK_SENTIMENTS = {
+    "praise",
+    "suggestion",
+    "issue",
+}
+
+_FEEDBACK_RATE_LOCK = threading.Lock()
+_FEEDBACK_IP_TIMESTAMPS: dict[str, list[float]] = {}
+
 ALLOWED_GPHOTO_HOSTS = {
     "photos.app.goo.gl",
     "photos.google.com",
@@ -319,6 +336,20 @@ def init_db() -> None:
                     level TEXT NOT NULL,
                     msg TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS reviewer_feedback (
+                    id TEXT PRIMARY KEY,
+                    reviewer_name TEXT NOT NULL DEFAULT 'Guest Reviewer',
+                    category TEXT NOT NULL DEFAULT 'general',
+                    sentiment TEXT NOT NULL DEFAULT 'suggestion',
+                    view_context TEXT NOT NULL DEFAULT '',
+                    book_id TEXT NOT NULL DEFAULT '',
+                    book_title TEXT NOT NULL DEFAULT '',
+                    message TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'open',
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_reviewer_feedback_created ON reviewer_feedback(created_at DESC);
                 """
             )
             conn.commit()
@@ -1603,11 +1634,34 @@ def get_full_catalog(conn: sqlite3.Connection | None = None) -> dict[str, Any]:
 
         groupings = build_groupings(books)
         stats = build_stats(books, pairings)
+        feedback_list: list[dict[str, Any]] = []
+        try:
+            fb_rows = conn.execute("SELECT * FROM reviewer_feedback ORDER BY created_at DESC").fetchall()
+            for fr in fb_rows:
+                feedback_list.append(
+                    {
+                        "id": fr["id"],
+                        "reviewer_name": fr["reviewer_name"],
+                        "category": fr["category"],
+                        "sentiment": fr["sentiment"],
+                        "view_context": fr["view_context"],
+                        "book_id": fr["book_id"],
+                        "book_title": fr["book_title"],
+                        "message": fr["message"],
+                        "status": fr["status"],
+                        "created_at": fr["created_at"],
+                    }
+                )
+        except sqlite3.OperationalError:
+            feedback_list = []
+        stats["feedback_total"] = len(feedback_list)
+        stats["feedback_open"] = sum(1 for f in feedback_list if f["status"] == "open")
         return {
             "books": books,
             "pairings": pairings,
             "groupings": groupings,
             "stats": stats,
+            "feedback": feedback_list,
         }
     finally:
         if close_after:
@@ -1661,6 +1715,7 @@ def filter_catalog(catalog: dict[str, Any], qs: dict[str, list[str]]) -> dict[st
         "pairings": filtered_pairings,
         "groupings": build_groupings(filtered_books),
         "stats": build_stats(filtered_books, filtered_pairings),
+        "feedback": catalog.get("feedback") or [],
     }
 
 
@@ -2620,6 +2675,25 @@ def build_xlsx_bytes(catalog: dict[str, Any]) -> bytes:
     sheet2_xml = _build_worksheet_xml(s2_headers, s2_rows, s2_widths)
     sheet3_xml = _build_worksheet_xml(s3_headers, s3_rows, s3_widths)
 
+    # Sheet 4: Reviewer Feedback
+    s4_headers = ["ID", "Submitted At", "Reviewer", "Sentiment", "Category", "Active View", "Referenced Book", "Status", "Feedback Message"]
+    s4_widths = [14, 20, 22, 14, 18, 16, 30, 12, 56]
+    s4_rows = [
+        [
+            fb.get("id", ""),
+            str(fb.get("created_at", ""))[:19],
+            fb.get("reviewer_name", "Guest Reviewer"),
+            fb.get("sentiment", "suggestion"),
+            fb.get("category", "general"),
+            fb.get("view_context", ""),
+            fb.get("book_title", ""),
+            fb.get("status", "open"),
+            fb.get("message", ""),
+        ]
+        for fb in (catalog.get("feedback") or [])
+    ]
+    sheet4_xml = _build_worksheet_xml(s4_headers, s4_rows, s4_widths)
+
     content_types = (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
         '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
@@ -2630,6 +2704,7 @@ def build_xlsx_bytes(catalog: dict[str, Any]) -> bytes:
         '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
         '<Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
         '<Override PartName="/xl/worksheets/sheet3.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+        '<Override PartName="/xl/worksheets/sheet4.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
         "</Types>"
     )
     root_rels = (
@@ -2646,6 +2721,7 @@ def build_xlsx_bytes(catalog: dict[str, Any]) -> bytes:
         '<sheet name="Library Catalog" sheetId="1" r:id="rId1"/>'
         '<sheet name="Groupings &amp; Pairings" sheetId="2" r:id="rId2"/>'
         '<sheet name="Inventory Summary" sheetId="3" r:id="rId3"/>'
+        '<sheet name="Reviewer Feedback" sheetId="4" r:id="rId4"/>'
         "</sheets>"
         "</workbook>"
     )
@@ -2655,7 +2731,8 @@ def build_xlsx_bytes(catalog: dict[str, Any]) -> bytes:
         '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>'
         '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/>'
         '<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet3.xml"/>'
-        '<Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>'
+        '<Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet4.xml"/>'
+        '<Relationship Id="rId5" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>'
         "</Relationships>"
     )
     styles_xml = (
@@ -2699,6 +2776,7 @@ def build_xlsx_bytes(catalog: dict[str, Any]) -> bytes:
         zf.writestr("xl/worksheets/sheet1.xml", sheet1_xml)
         zf.writestr("xl/worksheets/sheet2.xml", sheet2_xml)
         zf.writestr("xl/worksheets/sheet3.xml", sheet3_xml)
+        zf.writestr("xl/worksheets/sheet4.xml", sheet4_xml)
     return buf.getvalue()
 
 
@@ -3064,6 +3142,148 @@ def build_csv_bytes(catalog: dict[str, Any]) -> bytes:
     return ("\ufeff" + buf.getvalue()).encode("utf-8")
 
 
+def build_feedback_csv_bytes(feedback_list: list[dict[str, Any]]) -> bytes:
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow([
+        "ID", "Submitted At", "Reviewer", "Sentiment", "Category",
+        "Active View", "Referenced Book", "Status", "Feedback Message",
+    ])
+    for fb in feedback_list:
+        writer.writerow([
+            fb.get("id", ""),
+            fb.get("created_at", ""),
+            fb.get("reviewer_name", "Guest Reviewer"),
+            fb.get("sentiment", "suggestion"),
+            fb.get("category", "general"),
+            fb.get("view_context", ""),
+            fb.get("book_title", ""),
+            fb.get("status", "open"),
+            fb.get("message", ""),
+        ])
+    return ("\ufeff" + buf.getvalue()).encode("utf-8")
+
+
+def check_feedback_rate_limit(client_ip: str) -> None:
+    now = time.time()
+    with _FEEDBACK_RATE_LOCK:
+        recent = [t for t in _FEEDBACK_IP_TIMESTAMPS.get(client_ip, []) if now - t < 60.0]
+        if len(recent) >= 15:
+            raise ValueError("Too many feedback submissions in the last minute. Please wait a moment.")
+        recent.append(now)
+        _FEEDBACK_IP_TIMESTAMPS[client_ip] = recent
+
+
+def is_discord_configured() -> bool:
+    webhook_url = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
+    bot_token = os.environ.get("DISCORD_BOT_TOKEN", "").strip()
+    channel_id = os.environ.get("DISCORD_CHANNEL_ID", "").strip()
+    return bool(webhook_url or (bot_token and channel_id))
+
+
+def send_feedback_to_discord(fb_item: dict[str, Any]) -> bool:
+    """Relays a submitted reviewer feedback entry to Discord via webhook or bot channel token."""
+    webhook_url = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
+    bot_token = os.environ.get("DISCORD_BOT_TOKEN", "").strip()
+    channel_id = os.environ.get("DISCORD_CHANNEL_ID", "").strip()
+    app_url = os.environ.get("PUBLIC_APP_URL", "").strip()
+    if not (webhook_url or (bot_token and channel_id)):
+        return False
+
+    sentiment_meta = {
+        "praise": (0x10B981, "Looks Great"),
+        "suggestion": (0xD97706, "Suggestion"),
+        "issue": (0xE11D48, "Issue"),
+    }
+    category_meta = {
+        "general": "General Impression",
+        "design_ui": "Visual Styles & Theme",
+        "groupings": "Groupings & Pairings",
+        "catalog_data": "Book Metadata / Photos",
+        "feature_idea": "Exports & Feature Idea",
+    }
+    color, sent_label = sentiment_meta.get(str(fb_item.get("sentiment") or "suggestion"), (0xD97706, "Suggestion"))
+    cat_label = category_meta.get(str(fb_item.get("category") or "general"), "General Impression")
+    reviewer = str(fb_item.get("reviewer_name") or "Guest Reviewer").strip() or "Guest Reviewer"
+    view_ctx = str(fb_item.get("view_context") or "default").strip() or "default"
+
+    embed: dict[str, Any] = {
+        "title": f"[{sent_label}] {cat_label}"[:256],
+        "description": str(fb_item.get("message") or "")[:3500],
+        "color": color,
+        "fields": [
+            {"name": "Reviewer", "value": reviewer[:100], "inline": True},
+            {"name": "Active View", "value": view_ctx[:64], "inline": True},
+        ],
+        "footer": {"text": f"{COLLECTION_NAME} • {fb_item.get('id', '')}"},
+        "timestamp": fb_item.get("created_at") or now_iso(),
+    }
+    if app_url:
+        embed["url"] = app_url
+    if fb_item.get("book_title"):
+        embed["fields"].append(
+            {"name": "Referenced Volume", "value": str(fb_item["book_title"])[:256], "inline": False}
+        )
+
+    payload: dict[str, Any] = {
+        "content": f"**New `{COLLECTION_NAME}` Review Feedback** from **{reviewer}**",
+        "embeds": [embed],
+    }
+    if webhook_url:
+        payload["username"] = f"{COLLECTION_NAME} Feedback"
+        target_url = webhook_url
+        headers = {
+            "User-Agent": "DiscordBot (PhotoBookCatalog, 1.1)",
+            "Content-Type": "application/json",
+        }
+    else:
+        target_url = f"https://discord.com/api/v10/channels/{channel_id}/messages"
+        headers = {
+            "User-Agent": "DiscordBot (PhotoBookCatalog, 1.1)",
+            "Content-Type": "application/json",
+            "Authorization": f"Bot {bot_token}",
+        }
+
+    body_bytes = json.dumps(payload).encode("utf-8")
+    for attempt in range(2):
+        req = urllib.request.Request(target_url, data=body_bytes, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                if resp.status in (200, 201, 204):
+                    add_log(f"Relayed reviewer feedback {fb_item.get('id', '')} to Discord", "info")
+                    return True
+        except urllib.error.HTTPError as exc:
+            if exc.code == 429 and attempt == 0:
+                retry_after = 2.0
+                try:
+                    err_j = json.loads(exc.read().decode("utf-8", errors="replace"))
+                    retry_after = min(max(float(err_j.get("retry_after", 2.0)), 0.5), 10.0)
+                except Exception:
+                    pass
+                time.sleep(retry_after)
+                continue
+            raw = exc.read().decode("utf-8", errors="replace")[:240]
+            add_log(f"Discord relay HTTP {exc.code} for {fb_item.get('id', '')}: {raw}", "warn")
+            return False
+        except Exception as exc:
+            add_log(f"Discord relay error for {fb_item.get('id', '')}: {exc}", "warn")
+            return False
+    return False
+
+
+def dispatch_feedback_to_discord_async(fb_item: dict[str, Any]) -> None:
+    if not is_discord_configured():
+        return
+
+    def _worker() -> None:
+        try:
+            send_feedback_to_discord(fb_item)
+        except Exception as exc:
+            add_log(f"Discord async relay error: {exc}", "warn")
+
+    threading.Thread(target=_worker, name="discord-feedback-relay", daemon=True).start()
+
+
 # ---------------------------------------------------------------------------
 # HTTP Server & REST API
 # ---------------------------------------------------------------------------
@@ -3170,6 +3390,12 @@ class CatalogHandler(BaseHTTPRequestHandler):
                 "count": len(snaps),
                 "latest": snaps[0] if snaps else None,
             },
+            "feedback": catalog.get("feedback") or [],
+            "feedback_summary": {
+                "total": len(catalog.get("feedback") or []),
+                "open_count": sum(1 for f in (catalog.get("feedback") or []) if f.get("status") == "open"),
+                "discord_configured": is_discord_configured(),
+            },
         }
 
     def do_HEAD(self) -> None:
@@ -3196,6 +3422,27 @@ class CatalogHandler(BaseHTTPRequestHandler):
 
             if path == "/api/snapshots":
                 self._send_json({"ok": True, "snapshots": SnapshotManager.list_snapshots()})
+                return
+
+            if path == "/api/feedback":
+                with DB_LOCK:
+                    cat = get_full_catalog()
+                self._send_json({"ok": True, "feedback": cat.get("feedback") or []})
+                return
+
+            if path == "/api/feedback/export":
+                fmt = (qs.get("format", ["csv"])[0] or "csv").strip().lower()
+                with DB_LOCK:
+                    cat = get_full_catalog()
+                fb_list = cat.get("feedback") or []
+                date_str = dt.datetime.now().strftime("%Y-%m-%d")
+                slug = re.sub(r"[^a-z0-9_-]+", "-", COLLECTION_NAME.lower()).strip("-") or "library"
+                if fmt == "json":
+                    data = json.dumps(fb_list, indent=2, ensure_ascii=False).encode("utf-8")
+                    self._send_bytes(data, "application/json; charset=utf-8", filename=f"{slug}-feedback-{date_str}.json")
+                    return
+                data = build_feedback_csv_bytes(fb_list)
+                self._send_bytes(data, "text/csv; charset=utf-8", filename=f"{slug}-feedback-{date_str}.csv")
                 return
 
             m_diff = re.fullmatch(r"/api/snapshots/(snap_[0-9a-zA-Z_]+)/diff", path)
@@ -3607,6 +3854,66 @@ class CatalogHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True, "snapshot": snap, "snapshots": SnapshotManager.list_snapshots()})
                 return
 
+            if path == "/api/feedback":
+                xff = (self.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
+                client_ip = xff or (self.client_address[0] if self.client_address else "unknown")
+                check_feedback_rate_limit(client_ip)
+                message = str(body.get("message") or "").strip()
+                if not message:
+                    raise ValueError("Please enter your feedback message")
+                if len(message) > 3000:
+                    raise ValueError("Feedback message must be 3000 characters or fewer")
+                reviewer_name = str(body.get("reviewer_name") or "").strip()[:64] or "Guest Reviewer"
+                category = str(body.get("category") or "general").strip().lower()
+                if category not in VALID_FEEDBACK_CATEGORIES:
+                    category = "general"
+                sentiment = str(body.get("sentiment") or "suggestion").strip().lower()
+                if sentiment not in VALID_FEEDBACK_SENTIMENTS:
+                    sentiment = "suggestion"
+                view_context = str(body.get("view_context") or "").strip()[:32]
+                book_id = str(body.get("book_id") or "").strip()[:32]
+                book_title = ""
+                fb_id = make_id("fb")
+                ts = now_iso()
+                with DB_LOCK:
+                    conn = get_db()
+                    try:
+                        if book_id:
+                            row = conn.execute("SELECT title FROM books WHERE id = ?", (book_id,)).fetchone()
+                            if row:
+                                book_title = str(row["title"])
+                            else:
+                                book_id = ""
+                        conn.execute(
+                            """
+                            INSERT INTO reviewer_feedback (
+                                id, reviewer_name, category, sentiment, view_context,
+                                book_id, book_title, message, status, created_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', ?)
+                            """,
+                            (fb_id, reviewer_name, category, sentiment, view_context, book_id, book_title, message, ts),
+                        )
+                        conn.commit()
+                    finally:
+                        conn.close()
+                add_log(f"Reviewer feedback submitted by {reviewer_name} [{category}]", "info")
+                note_edit_for_milestone_snapshot("Reviewer feedback checkpoint")
+                fb_item = {
+                    "id": fb_id,
+                    "reviewer_name": reviewer_name,
+                    "category": category,
+                    "sentiment": sentiment,
+                    "view_context": view_context,
+                    "book_id": book_id,
+                    "book_title": book_title,
+                    "message": message,
+                    "status": "open",
+                    "created_at": ts,
+                }
+                dispatch_feedback_to_discord_async(fb_item)
+                self._send_json({"ok": True, "feedback_item": fb_item, "bootstrap": self._bootstrap_payload()})
+                return
+
             m_rest = re.fullmatch(r"/api/snapshots/(snap_[0-9a-zA-Z_]+)/restore", path)
             if m_rest:
                 res = SnapshotManager.restore_snapshot(m_rest.group(1))
@@ -3744,6 +4051,24 @@ class CatalogHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True, "bootstrap": self._bootstrap_payload()})
                 return
 
+            m_fb = re.fullmatch(r"/api/feedback/(fb_[0-9a-f]+)", path)
+            if m_fb:
+                fid = m_fb.group(1)
+                status = str(body.get("status") or "").strip().lower()
+                if status not in ("open", "resolved"):
+                    raise ValueError("Status must be 'open' or 'resolved'")
+                with DB_LOCK:
+                    conn = get_db()
+                    try:
+                        cur = conn.execute("UPDATE reviewer_feedback SET status = ? WHERE id = ?", (status, fid))
+                        if cur.rowcount == 0:
+                            raise FileNotFoundError("Feedback entry not found")
+                        conn.commit()
+                    finally:
+                        conn.close()
+                self._send_json({"ok": True, "bootstrap": self._bootstrap_payload()})
+                return
+
             self._send_json({"ok": False, "error": "Not found"}, 404)
         except FileNotFoundError as exc:
             self._send_json({"ok": False, "error": str(exc)}, 404)
@@ -3799,6 +4124,21 @@ class CatalogHandler(BaseHTTPRequestHandler):
                     conn = get_db()
                     try:
                         conn.execute("DELETE FROM book_pairings WHERE id = ?", (pid,))
+                        conn.commit()
+                    finally:
+                        conn.close()
+                self._send_json({"ok": True, "bootstrap": self._bootstrap_payload()})
+                return
+
+            m_fb = re.fullmatch(r"/api/feedback/(fb_[0-9a-f]+)", path)
+            if m_fb:
+                fid = m_fb.group(1)
+                with DB_LOCK:
+                    conn = get_db()
+                    try:
+                        cur = conn.execute("DELETE FROM reviewer_feedback WHERE id = ?", (fid,))
+                        if cur.rowcount == 0:
+                            raise FileNotFoundError("Feedback entry not found")
                         conn.commit()
                     finally:
                         conn.close()

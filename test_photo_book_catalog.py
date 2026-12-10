@@ -9,6 +9,7 @@ import sqlite3
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
@@ -195,7 +196,7 @@ class TestPhotoBookInventory(unittest.TestCase):
         self._insert_sample_books()
         cat = server.get_full_catalog()
 
-        # 1. Native 3-sheet Excel .xlsx
+        # 1. Native 4-sheet Excel .xlsx (including Reviewer Feedback sheet)
         xlsx_bytes = server.build_xlsx_bytes(cat)
         self.assertTrue(xlsx_bytes.startswith(b"PK\x03\x04"))
         with zipfile.ZipFile(io.BytesIO(xlsx_bytes), "r") as zf:
@@ -203,6 +204,7 @@ class TestPhotoBookInventory(unittest.TestCase):
             self.assertIn("xl/worksheets/sheet1.xml", names)
             self.assertIn("xl/worksheets/sheet2.xml", names)
             self.assertIn("xl/worksheets/sheet3.xml", names)
+            self.assertIn("xl/worksheets/sheet4.xml", names)
             # Parse every XML member to verify well-formedness
             for name in names:
                 if name.endswith(".xml") or name.endswith(".rels"):
@@ -260,6 +262,72 @@ class TestPhotoBookInventory(unittest.TestCase):
         with zipfile.ZipFile(io.BytesIO(zbytes), "r") as zf:
             self.assertIn(f"{snap_good['id']}/catalog.sqlite", zf.namelist())
             self.assertIn(f"{snap_good['id']}/manifest.json", zf.namelist())
+
+    def test_reviewer_feedback_storage_and_export(self) -> None:
+        b1, _, _ = self._insert_sample_books()
+        ts = server.now_iso()
+        with server.DB_LOCK:
+            conn = server.get_db()
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO reviewer_feedback (
+                        id, reviewer_name, category, sentiment, view_context,
+                        book_id, book_title, message, status, created_at
+                    ) VALUES ('fb_0000000001', 'Elena', 'design_ui', 'praise', 'shelf', ?, 'Manual of Woody Landscape Plants', 'Parchment theme looks great on Botanical Shelf view!', 'open', ?)
+                    """,
+                    (b1, ts),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+        cat = server.get_full_catalog()
+        self.assertEqual(len(cat["feedback"]), 1)
+        self.assertEqual(cat["stats"]["feedback_open"], 1)
+
+        csv_bytes = server.build_feedback_csv_bytes(cat["feedback"])
+        self.assertTrue(csv_bytes.startswith(b"\xef\xbb\xbf"))
+        self.assertIn(b"Parchment theme looks great", csv_bytes)
+
+        xlsx_bytes = server.build_xlsx_bytes(cat)
+        with zipfile.ZipFile(io.BytesIO(xlsx_bytes), "r") as zf:
+            s4 = zf.read("xl/worksheets/sheet4.xml").decode("utf-8")
+            self.assertIn("Parchment theme looks great", s4)
+            self.assertIn("Elena", s4)
+
+    def test_discord_feedback_relay(self) -> None:
+        captured: dict = {}
+
+        class _FakeResp:
+            status = 204
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+
+        def fake_urlopen(req, timeout=15):
+            captured["url"] = req.full_url
+            captured["ua"] = req.get_header("User-agent")
+            captured["body"] = json.loads(req.data.decode("utf-8"))
+            return _FakeResp()
+
+        fb_item = {
+            "id": "fb_test123456",
+            "reviewer_name": "Elena",
+            "category": "groupings",
+            "sentiment": "suggestion",
+            "view_context": "shelf",
+            "book_title": "Japanese Maples",
+            "message": "Love the Botanical Shelf — could we filter by USDA hardiness zone too?",
+            "created_at": server.now_iso(),
+        }
+        with mock.patch.dict(os.environ, {"DISCORD_WEBHOOK_URL": "https://discord.com/api/webhooks/mock/token", "PUBLIC_APP_URL": "https://example.org"}):
+            with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+                ok = server.send_feedback_to_discord(fb_item)
+        self.assertTrue(ok)
+        self.assertEqual(captured["url"], "https://discord.com/api/webhooks/mock/token")
+        self.assertEqual(captured["ua"], "DiscordBot (PhotoBookCatalog, 1.1)")
+        self.assertEqual(captured["body"]["embeds"][0]["title"], "[Suggestion] Groupings & Pairings")
+        self.assertIn("USDA hardiness zone", captured["body"]["embeds"][0]["description"])
 
 
 if __name__ == "__main__":
