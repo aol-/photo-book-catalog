@@ -46,7 +46,7 @@ class TestPhotoBookInventory(unittest.TestCase):
         self.orig_data_dir = server.DATA_DIR
         self.orig_collection = server.COLLECTION_NAME
         server.DATA_DIR = self.tmpdir
-        server.COLLECTION_NAME = "botanical-books"
+        server.COLLECTION_NAME = "my-books"
         server.init_db()
         server.SnapshotManager.ensure_baseline()
 
@@ -151,14 +151,14 @@ class TestPhotoBookInventory(unittest.TestCase):
         self.assertEqual(bad10, "")
 
     def test_google_photos_parser_empty_and_populated(self) -> None:
-        empty_html = '<html><head><meta property="og:title" content="botanical-books - Google Photos"></head><body>AF_initDataCallback({key:"ds:1",data:[]})</body></html>'
+        empty_html = '<html><head><meta property="og:title" content="my-books - Google Photos"></head><body>AF_initDataCallback({key:"ds:1",data:[]})</body></html>'
         parsed_empty = server.parse_google_photos_html(empty_html)
         self.assertTrue(parsed_empty["is_valid"])
-        self.assertEqual(parsed_empty["album_title"], "botanical-books")
+        self.assertEqual(parsed_empty["album_title"], "my-books")
         self.assertEqual(parsed_empty["items"], [])
 
         pop_html = (
-            '<html><head><meta property="og:title" content="botanical-books - Google Photos"></head><body>'
+            '<html><head><meta property="og:title" content="my-books - Google Photos"></head><body>'
             'AF_initDataCallback(["AF1QipAbCdEfGhIjKlMnOpQrStUvWxYz",["https://lh3.googleusercontent.com/pw/AP1GczTestPhoto1",1600,1200],1765300000000],'
             '["AF1QipZyXwVuTsRqPoNmLkJiHgFeDcBa",["https://lh3.googleusercontent.com/pw/AP1GczTestPhoto2",1200,1600],1765300015000])</body></html>'
         )
@@ -297,22 +297,27 @@ class TestPhotoBookInventory(unittest.TestCase):
             self.assertIn("Elena", s4)
 
     def test_discord_feedback_relay(self) -> None:
-        captured: dict = {}
+        captured_calls: list[dict] = []
 
         class _FakeResp:
-            status = 204
+            status = 200
             def __enter__(self): return self
             def __exit__(self, *args): return False
+            def read(self): return json.dumps({"id": "999888777666"}).encode("utf-8")
 
         def fake_urlopen(req, timeout=15):
-            captured["url"] = req.full_url
-            captured["ua"] = req.get_header("User-agent")
-            captured["body"] = json.loads(req.data.decode("utf-8"))
+            captured_calls.append({
+                "url": req.full_url,
+                "method": req.get_method(),
+                "ua": req.get_header("User-agent"),
+                "body": json.loads(req.data.decode("utf-8")),
+            })
             return _FakeResp()
 
         fb_item = {
             "id": "fb_test123456",
             "reviewer_name": "Elena",
+            "contact_email": "elena@example.org",
             "category": "groupings",
             "sentiment": "suggestion",
             "headline": "Add USDA hardiness zone filter to shelf view",
@@ -321,14 +326,114 @@ class TestPhotoBookInventory(unittest.TestCase):
             "message": "Love the Botanical Shelf — could we filter by USDA hardiness zone too?",
             "created_at": server.now_iso(),
         }
-        with mock.patch.dict(os.environ, {"DISCORD_WEBHOOK_URL": "https://discord.com/api/webhooks/mock/token", "PUBLIC_APP_URL": "https://example.org"}):
+        with mock.patch.dict(os.environ, {
+            "DISCORD_BOT_TOKEN": "mock-bot-token",
+            "DISCORD_CHANNEL_ID": "1234567890",
+            "PUBLIC_APP_URL": "https://example.org",
+        }, clear=False):
             with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
                 ok = server.send_feedback_to_discord(fb_item)
         self.assertTrue(ok)
-        self.assertEqual(captured["url"], "https://discord.com/api/webhooks/mock/token")
-        self.assertEqual(captured["ua"], "DiscordBot (PhotoBookCatalog, 1.1)")
-        self.assertEqual(captured["body"]["embeds"][0]["title"], "Add USDA hardiness zone filter to shelf view")
-        self.assertIn("USDA hardiness zone", captured["body"]["embeds"][0]["description"])
+        self.assertEqual(len(captured_calls), 1)
+        call = captured_calls[0]
+        self.assertIn("/channels/1234567890/messages", call["url"])
+        self.assertEqual(call["ua"], "DiscordBot (PhotoBookCatalog, 1.2)")
+        self.assertEqual(call["body"]["embeds"][0]["title"], "Add USDA hardiness zone filter to shelf view")
+        # Verify Discord ActionRow Link Button attached with signed HMAC notify URL
+        btn = call["body"]["components"][0]["components"][0]
+        self.assertEqual(btn["style"], 5)
+        self.assertIn("/api/feedback/fb_test123456/notify?sig=", btn["url"])
+        sig = btn["url"].split("sig=")[1]
+        self.assertTrue(server.verify_feedback_notify_token("fb_test123456", sig))
+        self.assertFalse(server.verify_feedback_notify_token("fb_test123456", "bad_signature"))
+
+        # Verify no button when contact_email is omitted
+        fb_no_email = dict(fb_item, contact_email="")
+        p_no_btn = server._build_discord_feedback_payload(fb_no_email, include_button=False)
+        self.assertNotIn("components", p_no_btn)
+
+    def test_site_log_comparison_privacy_and_email_delivery(self) -> None:
+        # 1. Insert feedback with private contact email
+        ts = server.now_iso()
+        with server.DB_LOCK:
+            conn = server.get_db()
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO reviewer_feedback (
+                        id, reviewer_name, contact_email, category, sentiment, view_context,
+                        book_id, book_title, message, status, created_at
+                    ) VALUES ('fb_cmp000001', 'Elena', 'elena.gardener@example.org', 'groupings', 'suggestion', 'Botanical Shelf', '', '', 'Please add a USDA hardiness zone filter to the Botanical Shelf view.', 'open', ?)
+                    """,
+                    (ts,),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+        # 2. Verify public catalog NEVER leaks raw contact_email
+        cat = server.get_full_catalog()
+        fb_pub = next(f for f in cat["feedback"] if f["id"] == "fb_cmp000001")
+        self.assertNotIn("contact_email", fb_pub)
+        self.assertTrue(fb_pub["has_email"])
+        self.assertEqual(fb_pub["masked_email"], "e***@example.org")
+
+        # 3. Before the requested change is logged, comparison MUST flag unmatched/partial (never claim verified!)
+        with mock.patch.dict(os.environ, {"GEMINI_API_KEY": ""}, clear=False):
+            _, cmp_before, _ = server.compare_feedback_with_site_log("fb_cmp000001")
+            self.assertNotEqual(cmp_before["match_status"], "verified")
+
+            # 4. Log the actual shipped site change and re-compare -> VERIFIED!
+            chg = server.add_changelog_entry(
+                title="Added USDA Hardiness Zone Filter on Botanical Shelf",
+                description="Reviewers can now filter the Botanical Shelf view by USDA hardiness zone directly from the filter bar.",
+                target_path="/?view=shelf",
+            )
+            fb_row, cmp_after, changelog = server.compare_feedback_with_site_log("fb_cmp000001")
+            self.assertEqual(cmp_after["match_status"], "verified")
+            self.assertEqual(cmp_after["matched_change_id"], chg["id"])
+            self.assertIn(f"change={chg['id']}", cmp_after["change_url"])
+            self.assertIn("view=shelf", cmp_after["change_url"])
+
+        # 5. Verify HTML verification console renders side-by-side comparison & email preview
+        sig = server.sign_feedback_notify_token("fb_cmp000001")
+        page = server.render_feedback_notify_page(fb_row, cmp_after, changelog, sig).decode("utf-8")
+        self.assertIn("VERIFIED SITE LOG MATCH", page)
+        self.assertIn("elena.gardener@example.org", page)
+        self.assertIn("Added USDA Hardiness Zone Filter", page)
+
+        # 6. Verify SMTP multipart email dispatch (mocked smtplib.SMTP)
+        sent_msgs: list = []
+
+        class _FakeSMTP:
+            def __init__(self, host, port, timeout=20): pass
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def starttls(self): pass
+            def login(self, u, p): pass
+            def send_message(self, msg): sent_msgs.append(msg)
+
+        with mock.patch.dict(os.environ, {
+            "SMTP_HOST": "smtp.gmail.com",
+            "SMTP_PORT": "587",
+            "SMTP_TLS": "1",
+            "SMTP_USER": "curator@example.org",
+            "SMTP_PASS": "testapppassword1",
+            "SMTP_FROM": "curator@example.org",
+            "SMTP_SENDER_NAME": "Botanical Library",
+        }):
+            with mock.patch("smtplib.SMTP", _FakeSMTP):
+                server.send_feedback_update_email(
+                    to_email="elena.gardener@example.org",
+                    reviewer_name="Elena",
+                    original_feedback=fb_row["message"],
+                    subject=cmp_after["email_subject"],
+                    change_description=cmp_after["email_description"],
+                    change_link=cmp_after["change_url"],
+                )
+        self.assertEqual(len(sent_msgs), 1)
+        self.assertEqual(sent_msgs[0]["To"], "elena.gardener@example.org")
+        self.assertIn("USDA Hardiness Zone Filter", sent_msgs[0].get_body(preferencelist=("plain",)).get_content())
 
     def test_feedback_heuristic_triage_and_minimal_ui_contract(self) -> None:
         t_praise = server.heuristic_triage_feedback("Love the Parchment color scheme, looks clean and warm!")
@@ -342,13 +447,14 @@ class TestPhotoBookInventory(unittest.TestCase):
         self.assertEqual(t_grp["sentiment"], "suggestion")
         self.assertEqual(t_grp["category"], "groupings")
 
-        # Verify index.html feedback panel has ONLY Reviewer Name & Feedback inputs (zero <select> dropdowns)
+        # Verify index.html feedback panel has Reviewer Name, Contact Email, Feedback, and ZERO <select> dropdowns
         idx_path = Path(__file__).resolve().parent / "index.html"
         html = idx_path.read_text(encoding="utf-8")
         panel_start = html.index('id="feedbackPanel"')
         panel_end = html.index('id="feedbackCallout"')
         panel_html = html[panel_start:panel_end]
         self.assertIn('id="fbName"', panel_html)
+        self.assertIn('id="fbEmail"', panel_html)
         self.assertIn('id="fbMessage"', panel_html)
         self.assertNotIn("<select", panel_html)
 

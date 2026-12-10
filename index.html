@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Photo Book Catalog // AI Vision & ISBN Library Vault</title>
+  <title>Photo Book Catalog // AI Vision &amp; ISBN Library Vault</title>
   <meta name="robots" content="noindex, nofollow, noarchive">
   <meta name="theme-color" content="#f4efe4" id="metaThemeColor">
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
@@ -155,7 +155,7 @@
     .log-strip .err { color: var(--rose); }
 
     /* Inputs */
-    input[type="text"], input[type="url"], input[type="number"], input[type="search"], select, textarea {
+    input[type="text"], input[type="email"], input[type="url"], input[type="number"], input[type="search"], select, textarea {
       background: var(--input-bg); color: var(--text); border: 1px solid var(--border);
       border-radius: 7px; padding: 8px 11px; font-family: var(--font-sans); font-size: 0.82rem;
       outline: none; transition: border-color 0.15s;
@@ -579,6 +579,14 @@
       color: var(--emerald); font-size: 0.78rem; font-weight: 600; line-height: 1.4;
     }
     .fb-success-banner.show { display: block; }
+    .chg-item {
+      border: 1px solid var(--border); border-radius: 9px; background: var(--panel-soft);
+      padding: 13px 15px; margin-bottom: 10px;
+    }
+    .chg-item.highlight {
+      border-color: var(--gold); background: var(--gold-dim);
+      box-shadow: 0 0 0 2px rgba(251, 191, 36, 0.24);
+    }
     @media (max-width: 640px) { .feedback-dock { right: 12px; bottom: 16px; } }
   </style>
 </head>
@@ -590,17 +598,18 @@
         <img src="/favicon.svg" alt="" class="brand-logo">
         <span id="statusDot" class="dot"></span>
         <div>
-          <div class="brand-title" id="brandTitle">PHOTO BOOK CATALOG // LIBRARY VAULT</div>
-          <div class="brand-sub">SELF-HOSTED AI VISION &amp; ISBN INVENTORY</div>
+          <div class="brand-title" id="brandTitle">PHOTO BOOK CATALOG // VISUAL LIBRARY VAULT</div>
+          <div class="brand-sub">UNLISTED BOTANICAL &amp; HORTICULTURAL BOOK VAULT</div>
         </div>
-        <span class="pill ok">LOCAL VAULT</span>
+        <span class="pill gold">UNLISTED</span>
       </div>
       <div class="hud-right">
-        <span id="albumPill" class="pill">ALBUM: SYNC</span>
+        <span id="albumPill" class="pill">ALBUM: MY-BOOKS</span>
         <button class="btn btn-sm" id="btnAlbumSettings" title="Configure Google Photos shared album link">&#9881; ALBUM</button>
         <button class="btn btn-primary btn-sm" id="btnSyncNow" title="Poll Google Photos shared album immediately">&#8635; SYNC</button>
         <button class="btn btn-primary" id="btnAddBooks">+ ADD / UPLOAD</button>
         <button class="btn btn-gold" id="btnSnapshots">SNAPSHOTS (<span id="snapCount">0</span>)</button>
+        <button class="btn btn-sm" id="btnChangelog" title="View Site Change Log & Recent Updates">SITE LOG</button>
         <button class="btn btn-cyan" id="btnExport">EXPORT &#9662;</button>
         <button class="btn btn-sm" id="btnToggleStats" title="Toggle Graphical Statistics Dashboard">STATS</button>
         <button class="btn btn-sm" id="btnTheme" title="Switch Obsidian Dark / Herbarium Parchment theme">&#9788; THEME</button>
@@ -621,7 +630,7 @@
         <button class="btn btn-primary" id="btnSaveAlbumUrl">CONNECT &amp; AUTO-SYNC</button>
       </div>
       <div class="album-help">
-        In Google Photos, open your book photos album &rarr; click <strong>Share &rarr; Create link</strong> &rarr; paste the <code>https://photos.app.goo.gl/...</code> URL above. Once connected, new book cover/ISBN photos dropped into that album are archived locally, segmented by physical book, scanned via Gemini Vision + Open Library/Google Books, grouped, and snapshotted automatically every 90s.
+        In Google Photos, open your shared book album &rarr; click <strong>Share &rarr; Create link</strong> &rarr; paste the <code>https://photos.app.goo.gl/...</code> URL above. Once connected, new book cover/ISBN photos dropped into your album are archived locally, segmented by physical book, scanned via Gemini Vision + Open Library/Google Books, grouped, and snapshotted automatically every 90s.
       </div>
       <div id="albumLogs" class="log-strip"></div>
     </section>
@@ -821,12 +830,23 @@
     </div>
   </div>
 
+  <!-- Site Change Log Modal -->
+  <div class="modal-backdrop" id="changelogModal">
+    <div class="modal narrow">
+      <div class="modal-hdr">
+        <h2>&#128220; SITE CHANGE LOG &amp; RECENT UPDATES</h2>
+        <button class="btn btn-sm" onclick="closeModal('changelogModal')">CLOSE &#10005;</button>
+      </div>
+      <div id="changelogList"></div>
+    </div>
+  </div>
+
   <!-- Full-Screen Photo Lightbox -->
   <div class="lightbox" id="lightbox" onclick="this.classList.remove('open')">
     <img id="lightboxImg" src="" alt="Book photograph">
   </div>
 
-  <!-- Right-Side Floating Reviewer Feedback Bubble & Streamlined 2-Field Panel -->
+  <!-- Right-Side Floating Reviewer Feedback Bubble & Streamlined Panel (Zero Dropdowns) -->
   <aside class="feedback-dock" aria-label="Reviewer Feedback">
     <div id="feedbackPanel" class="feedback-panel" role="dialog" aria-label="Share Feedback">
       <div class="feedback-panel-hdr">
@@ -841,6 +861,10 @@
         <div>
           <label class="field-lbl" for="fbName">Reviewer Name</label>
           <input type="text" id="fbName" style="width:100%;" maxlength="64" placeholder="Your name or initials">
+        </div>
+        <div>
+          <label class="field-lbl" for="fbEmail">Contact Email (optional)</label>
+          <input type="email" id="fbEmail" style="width:100%;" maxlength="160" placeholder="Get emailed a link &amp; summary when your idea ships">
         </div>
         <div>
           <label class="field-lbl" for="fbMessage">Feedback</label>
@@ -1151,12 +1175,12 @@
         vp.innerHTML = `
           <div class="empty-vault">
             <span class="pill ok" style="margin-bottom:12px;">VAULT ONLINE &bull; BASELINE SNAPSHOT SECURED</span>
-            <h2>Ready for Your Photo Book Library</h2>
-            <p>Drop book cover, spine, copyright, or ISBN photos into your connected Google Photos album &mdash; or upload directly below &mdash; to automatically identify, enrich, group, pair, and snapshot your collection.</p>
+            <h2>Ready for Your <em>Photo Book</em> Library</h2>
+            <p>Drop book cover, spine, copyright, or ISBN photos into your Google Photos shared album &mdash; or upload directly below &mdash; to automatically identify, enrich, group, pair, and snapshot your collection.</p>
             <div class="empty-steps">
               <div class="empty-step">
                 <div class="step-n">STEP 01 // GOOGLE PHOTOS</div>
-                <h4>Link Shared Album</h4>
+                <h4>Link Your Shared Album</h4>
                 <p>${connected ? 'Connected and actively polling every 90s for newly added photos.' : 'Open your album in Google Photos &rarr; Share &rarr; Create link &rarr; paste in the Album bar above.'}</p>
               </div>
               <div class="empty-step">
@@ -1925,6 +1949,9 @@
         const savedName = localStorage.getItem('pbc_reviewer_name') || '';
         const nameEl = document.getElementById('fbName');
         if (savedName && !nameEl.value) nameEl.value = savedName;
+        const savedEmail = localStorage.getItem('pbc_reviewer_email') || '';
+        const emailEl = document.getElementById('fbEmail');
+        if (savedEmail && !emailEl.value) emailEl.value = savedEmail;
         const savedDraft = localStorage.getItem('pbc_fb_draft') || '';
         const msgEl = document.getElementById('fbMessage');
         if (savedDraft && !msgEl.value) msgEl.value = savedDraft;
@@ -1936,16 +1963,65 @@
       }
     }
 
+    function openChangelogModal(highlightId = '') {
+      const list = STATE.data?.changelog || [];
+      const box = document.getElementById('changelogList');
+      if (!list.length) {
+        box.innerHTML = '<div style="font-size:0.82rem;color:var(--muted);">No site updates recorded yet.</div>';
+      } else {
+        box.innerHTML = list.map(c => {
+          const isHi = highlightId && c.id === highlightId;
+          return `
+            <div class="chg-item ${isHi ? 'highlight' : ''}" id="chg_${esc(c.id)}">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:5px;">
+                <strong style="font-size:0.92rem;color:var(--text);">${isHi ? '&#10024; ' : ''}${esc(c.title)}</strong>
+                <span class="pill ${isHi ? 'gold' : 'ok'}">${esc(c.version_tag || (c.created_at || '').slice(0, 10))}</span>
+              </div>
+              <div style="font-size:0.82rem;color:var(--text-soft);line-height:1.5;">${esc(c.description)}</div>
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-top:8px;">
+                <span class="mono" style="font-size:0.65rem;color:var(--muted);">${esc((c.created_at || '').replace('T', ' ').slice(0, 16))} UTC &bull; ${esc(c.id)}</span>
+                ${c.target_path && c.target_path.includes('view=') ? `<button class="btn btn-sm btn-primary" onclick="jumpToTargetPath('${esc(c.target_path)}')">VIEW FEATURE &rarr;</button>` : ''}
+              </div>
+            </div>
+          `;
+        }).join('');
+      }
+      openModal('changelogModal');
+      if (highlightId) {
+        setTimeout(() => document.getElementById(`chg_${highlightId}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' }), 100);
+      }
+    }
+
+    function jumpToTargetPath(targetPath) {
+      try {
+        const u = new URL(targetPath, window.location.origin);
+        const v = u.searchParams.get('view');
+        if (v && ['gallery', 'shelf', 'groupings', 'ledger', 'dossier'].includes(v)) {
+          STATE.view = v;
+          localStorage.setItem('pbc_view', v);
+        }
+      } catch (_) {}
+      closeModal('changelogModal');
+      renderAll();
+    }
+
     async function submitReviewerFeedback() {
       const msgEl = document.getElementById('fbMessage');
       const nameEl = document.getElementById('fbName');
+      const emailEl = document.getElementById('fbEmail');
       const message = msgEl.value.trim();
       if (!message) {
         msgEl.focus();
         return showToast('Please enter your feedback first', 'err');
       }
+      const contact_email = emailEl.value.trim();
+      if (contact_email && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(contact_email)) {
+        emailEl.focus();
+        return showToast('Please enter a valid contact email (or leave blank)', 'err');
+      }
       const reviewer_name = nameEl.value.trim();
       if (reviewer_name) localStorage.setItem('pbc_reviewer_name', reviewer_name);
+      if (contact_email) localStorage.setItem('pbc_reviewer_email', contact_email);
       const ctx = getPassiveFeedbackContext();
       const btn = document.getElementById('btnSubmitFeedback');
       btn.disabled = true;
@@ -1955,6 +2031,7 @@
           method: 'POST',
           body: JSON.stringify({
             reviewer_name: reviewer_name || 'Guest Reviewer',
+            contact_email,
             view_context: ctx.view_context,
             book_id: ctx.book_id,
             message,
@@ -1966,7 +2043,10 @@
         updateFeedbackCharCount();
         const banner = document.getElementById('fbSuccessBanner');
         const who = reviewer_name ? `, ${esc(reviewer_name)}` : '';
-        banner.innerHTML = `&#10003; Sent${who}! Thank you &mdash; feel free to keep browsing and send more thoughts anytime.`;
+        const emailNote = contact_email
+          ? ` We'll email <strong>${esc(contact_email)}</strong> a link and description once your update is live.`
+          : ' Feel free to keep browsing and send more thoughts anytime.';
+        banner.innerHTML = `&#10003; Sent${who}! Thank you &mdash;${emailNote}`;
         banner.classList.add('show');
         showToast('Feedback sent — thank you!', 'ok');
       } catch (e) {
@@ -1987,9 +2067,23 @@
       renderFeedbackWidget();
     }
 
+    let _initialDeepLinkHandled = false;
     async function loadBootstrap() {
       try {
         STATE.data = await api('/api/bootstrap');
+        if (!_initialDeepLinkHandled) {
+          _initialDeepLinkHandled = true;
+          const qs = new URLSearchParams(window.location.search);
+          const reqView = qs.get('view');
+          if (reqView && ['gallery', 'shelf', 'groupings', 'ledger', 'dossier'].includes(reqView)) {
+            STATE.view = reqView;
+          }
+          renderAll();
+          const chgId = qs.get('change');
+          if (chgId) openChangelogModal(chgId);
+          else if (qs.get('changelog') === '1') openChangelogModal('');
+          return;
+        }
         renderAll();
       } catch (e) {
         showToast('Failed loading library: ' + e.message, 'err');
@@ -2164,6 +2258,7 @@
     });
 
     document.getElementById('btnSnapshots').addEventListener('click', openSnapshotsModal);
+    document.getElementById('btnChangelog').addEventListener('click', () => openChangelogModal(''));
     document.getElementById('btnCreateSnapshot').addEventListener('click', async () => {
       const label = document.getElementById('snapLabelInput').value.trim();
       try {

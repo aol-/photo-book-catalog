@@ -3,7 +3,8 @@
 Photo Book Catalog — Photo-Centric Book Inventory & Google Photos Sync
 ======================================================================
 Zero-pip-dependency Python 3 web service & Google Photos album sync engine.
-Self-hosted Python 3 HTTP server and SQLite WAL book vault.
+Runs locally on 127.0.0.1:8904 (or behind any reverse proxy) with optional
+built-in static frontend serving (`--static-dir`).
 
 Core Pipeline:
   1. Background Google Photos shared album poller (90s interval +
@@ -35,6 +36,7 @@ import base64
 import csv
 import datetime as dt
 import hashlib
+import hmac
 import html as html_mod
 import io
 import json
@@ -44,6 +46,7 @@ import os
 import re
 import secrets
 import shutil
+import smtplib
 import sqlite3
 import struct
 import subprocess
@@ -56,6 +59,7 @@ import urllib.request
 import uuid
 import zipfile
 from collections import Counter, defaultdict
+from email.message import EmailMessage
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -180,6 +184,7 @@ VALID_FEEDBACK_SENTIMENTS = {
 
 _FEEDBACK_RATE_LOCK = threading.Lock()
 _FEEDBACK_IP_TIMESTAMPS: dict[str, list[float]] = {}
+EMAIL_RE = re.compile(r"^[^@\s<>\"']+@[^@\s<>\"']+\.[^@\s<>\"']+$")
 
 ALLOWED_GPHOTO_HOSTS = {
     "photos.app.goo.gl",
@@ -340,6 +345,7 @@ def init_db() -> None:
                 CREATE TABLE IF NOT EXISTS reviewer_feedback (
                     id TEXT PRIMARY KEY,
                     reviewer_name TEXT NOT NULL DEFAULT 'Guest Reviewer',
+                    contact_email TEXT NOT NULL DEFAULT '',
                     category TEXT NOT NULL DEFAULT 'general',
                     sentiment TEXT NOT NULL DEFAULT 'suggestion',
                     view_context TEXT NOT NULL DEFAULT '',
@@ -347,14 +353,188 @@ def init_db() -> None:
                     book_title TEXT NOT NULL DEFAULT '',
                     message TEXT NOT NULL,
                     status TEXT NOT NULL DEFAULT 'open',
+                    discord_message_id TEXT NOT NULL DEFAULT '',
+                    discord_via TEXT NOT NULL DEFAULT '',
+                    notified_at TEXT NOT NULL DEFAULT '',
+                    notified_change_id TEXT NOT NULL DEFAULT '',
+                    notified_summary TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_reviewer_feedback_created ON reviewer_feedback(created_at DESC);
+
+                CREATE TABLE IF NOT EXISTS site_changelog (
+                    id TEXT PRIMARY KEY,
+                    version_tag TEXT NOT NULL DEFAULT '',
+                    title TEXT NOT NULL,
+                    description TEXT NOT NULL,
+                    target_path TEXT NOT NULL DEFAULT '/',
+                    feedback_id TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_site_changelog_created ON site_changelog(created_at DESC);
                 """
+            )
+            # Safe additive column migrations for pre-existing databases
+            existing_fb_cols = {
+                str(r["name"]) for r in conn.execute("PRAGMA table_info(reviewer_feedback)").fetchall()
+            }
+            for col_name, col_def in (
+                ("contact_email", "TEXT NOT NULL DEFAULT ''"),
+                ("discord_message_id", "TEXT NOT NULL DEFAULT ''"),
+                ("discord_via", "TEXT NOT NULL DEFAULT ''"),
+                ("notified_at", "TEXT NOT NULL DEFAULT ''"),
+                ("notified_change_id", "TEXT NOT NULL DEFAULT ''"),
+                ("notified_summary", "TEXT NOT NULL DEFAULT ''"),
+            ):
+                if col_name not in existing_fb_cols:
+                    conn.execute(f"ALTER TABLE reviewer_feedback ADD COLUMN {col_name} {col_def}")
+
+            # Seed initial Site Change Log milestones if empty
+            if conn.execute("SELECT COUNT(*) AS c FROM site_changelog").fetchone()["c"] == 0:
+                seed_ts = now_iso()
+                seeds = [
+                    (
+                        "chg_seed000100",
+                        "v1.0.0",
+                        "Photo-Centric Book Vault, 5 Visual Styles, Groupings, Exports & Snapshots",
+                        "Launched the photo-centric book inventory vault with Google Photos album sync, Gemini Vision cover & ISBN scanning, Open Library/Google Books enrichment, 5 visual views, closely-related groupings & companion pairings, layered Curator Annotations, native Excel/PDF/CSV/JSON exports, and SHA-256 verified SQLite snapshots.",
+                        "/?view=gallery",
+                        seed_ts,
+                    ),
+                    (
+                        "chg_seed000110",
+                        "v1.1.0",
+                        "Herbarium Parchment Default Theme & Streamlined Feedback Bubble",
+                        "Updated initial visits to open in the warm Herbarium Parchment theme (with 1-click Obsidian toggle) and added a streamlined right-side Reviewer Feedback bubble with draft auto-save and automatic context capture.",
+                        "/?view=shelf",
+                        seed_ts,
+                    ),
+                    (
+                        "chg_seed000120",
+                        "v1.2.0",
+                        "Contact Email Opt-In, Site Change Log & Verified Change Notifications",
+                        "Added optional contact email on the Reviewer Feedback bubble, a browsable Site Change Log, and a verified change-comparison workflow so reviewers can receive an accurate email link and description whenever their requested update ships.",
+                        "/?changelog=1",
+                        seed_ts,
+                    ),
+                ]
+                for row in seeds:
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO site_changelog (id, version_tag, title, description, target_path, feedback_id, created_at)
+                        VALUES (?, ?, ?, ?, ?, '', ?)
+                        """,
+                        row,
+                    )
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def mask_email(addr: str) -> str:
+    s = (addr or "").strip()
+    if "@" not in s:
+        return ""
+    local, dom = s.split("@", 1)
+    if len(local) <= 1:
+        return f"*@{dom}"
+    return f"{local[0]}***@{dom}"
+
+
+def _get_notify_secret() -> bytes:
+    env_sec = os.environ.get("NOTIFY_HMAC_SECRET", "").strip()
+    if env_sec:
+        return env_sec.encode("utf-8")
+    p = DATA_DIR / "notify_secret"
+    if p.exists():
+        raw = p.read_text(encoding="utf-8").strip()
+        if len(raw) >= 32:
+            return raw.encode("utf-8")
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    raw = secrets.token_hex(32)
+    p.write_text(raw, encoding="utf-8")
+    os.chmod(p, 0o600)
+    return raw.encode("utf-8")
+
+
+def sign_feedback_notify_token(fb_id: str) -> str:
+    return hmac.new(_get_notify_secret(), f"notify:{fb_id}".encode("utf-8"), hashlib.sha256).hexdigest()[:32]
+
+
+def verify_feedback_notify_token(fb_id: str, sig: str) -> bool:
+    if not fb_id or not sig:
+        return False
+    expected = sign_feedback_notify_token(fb_id)
+    return hmac.compare_digest(str(sig).strip().lower(), expected.lower())
+
+
+def list_changelog_entries(conn: sqlite3.Connection | None = None, limit: int = 60) -> list[dict[str, Any]]:
+    close_after = conn is None
+    if conn is None:
+        conn = get_db()
+    try:
+        rows = conn.execute(
+            "SELECT * FROM site_changelog ORDER BY created_at DESC, id DESC LIMIT ?", (limit,)
+        ).fetchall()
+        return [
+            {
+                "id": r["id"],
+                "version_tag": r["version_tag"],
+                "title": r["title"],
+                "description": r["description"],
+                "target_path": r["target_path"] or "/",
+                "feedback_id": r["feedback_id"] or "",
+                "created_at": r["created_at"],
+            }
+            for r in rows
+        ]
+    except sqlite3.OperationalError:
+        return []
+    finally:
+        if close_after:
+            conn.close()
+
+
+def add_changelog_entry(
+    title: str,
+    description: str,
+    target_path: str = "/",
+    version_tag: str = "",
+    feedback_id: str = "",
+) -> dict[str, Any]:
+    clean_title = (title or "").strip()[:160]
+    clean_desc = (description or "").strip()[:2400]
+    if not clean_title or not clean_desc:
+        raise ValueError("Both title and description are required for a site changelog entry")
+    clean_path = (target_path or "/").strip()
+    if not clean_path.startswith("/"):
+        clean_path = "/" + clean_path
+    clean_ver = (version_tag or "").strip()[:32] or dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
+    cid = make_id("chg")
+    ts = now_iso()
+    with DB_LOCK:
+        conn = get_db()
+        try:
+            conn.execute(
+                """
+                INSERT INTO site_changelog (id, version_tag, title, description, target_path, feedback_id, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (cid, clean_ver, clean_title, clean_desc, clean_path[:180], (feedback_id or "").strip()[:32], ts),
             )
             conn.commit()
         finally:
             conn.close()
+    add_log(f"Site Change Log recorded: '{clean_title}' [{cid}]", "success")
+    return {
+        "id": cid,
+        "version_tag": clean_ver,
+        "title": clean_title,
+        "description": clean_desc,
+        "target_path": clean_path[:180],
+        "feedback_id": (feedback_id or "").strip()[:32],
+        "created_at": ts,
+    }
 
 
 def add_log(msg: str, level: str = "info") -> None:
@@ -500,7 +680,7 @@ def http_json(
 ) -> tuple[int, dict[str, str], Any]:
     data = None
     req_headers = dict(headers or {})
-    req_headers.setdefault("User-Agent", "PhotoBookCatalog/1.0 (+https://github.com/aol-/photo-book-catalog)")
+    req_headers.setdefault("User-Agent", "PhotoBookCatalog/1.2 (+https://github.com/aol-/photo-book-catalog)")
     if isinstance(body, dict):
         data = json.dumps(body).encode("utf-8")
         req_headers.setdefault("Content-Type", "application/json")
@@ -1638,10 +1818,14 @@ def get_full_catalog(conn: sqlite3.Connection | None = None) -> dict[str, Any]:
         try:
             fb_rows = conn.execute("SELECT * FROM reviewer_feedback ORDER BY created_at DESC").fetchall()
             for fr in fb_rows:
+                keys = fr.keys()
+                raw_email = fr["contact_email"] if "contact_email" in keys else ""
                 feedback_list.append(
                     {
                         "id": fr["id"],
                         "reviewer_name": fr["reviewer_name"],
+                        "has_email": bool(raw_email),
+                        "masked_email": mask_email(raw_email),
                         "category": fr["category"],
                         "sentiment": fr["sentiment"],
                         "view_context": fr["view_context"],
@@ -1649,11 +1833,14 @@ def get_full_catalog(conn: sqlite3.Connection | None = None) -> dict[str, Any]:
                         "book_title": fr["book_title"],
                         "message": fr["message"],
                         "status": fr["status"],
+                        "notified_at": fr["notified_at"] if "notified_at" in keys else "",
+                        "notified_change_id": fr["notified_change_id"] if "notified_change_id" in keys else "",
                         "created_at": fr["created_at"],
                     }
                 )
         except sqlite3.OperationalError:
             feedback_list = []
+        changelog_list = list_changelog_entries(conn, limit=60)
         stats["feedback_total"] = len(feedback_list)
         stats["feedback_open"] = sum(1 for f in feedback_list if f["status"] == "open")
         return {
@@ -1662,6 +1849,7 @@ def get_full_catalog(conn: sqlite3.Connection | None = None) -> dict[str, Any]:
             "groupings": groupings,
             "stats": stats,
             "feedback": feedback_list,
+            "changelog": changelog_list,
         }
     finally:
         if close_after:
@@ -1716,6 +1904,7 @@ def filter_catalog(catalog: dict[str, Any], qs: dict[str, list[str]]) -> dict[st
         "groupings": build_groupings(filtered_books),
         "stats": build_stats(filtered_books, filtered_pairings),
         "feedback": catalog.get("feedback") or [],
+        "changelog": catalog.get("changelog") or [],
     }
 
 
@@ -2322,7 +2511,7 @@ def create_book_by_isbn_or_query(isbn_or_query: str, custom_group: str = "") -> 
 
 
 def run_album_scan(immediate: bool = False) -> dict[str, Any]:
-    """Polls a connected Google Photos shared album, archives new photos, segments books, catalogs, and snapshots."""
+    """Polls the connected Google Photos shared album, archives new photos, segments books, catalogs, and snapshots."""
     cfg = get_album_config()
     album_url = (cfg.get("album_url") or "").strip()
     if not album_url:
@@ -3044,7 +3233,7 @@ def build_pdf_bytes(catalog: dict[str, Any], pdir: Path | None = None) -> bytes:
     for p_idx, strm in enumerate(pages_streams, start=1):
         footer = (
             f"BT 0.45 0.52 0.49 rg /F4 7.5 Tf {margin_l:.2f} 24.00 Td "
-            f"(Photo Book Catalog  -  Page {p_idx} of {total_pages}) Tj ET\n"
+            f"(Unlisted Photo Book Inventory  -  Page {p_idx} of {total_pages}) Tj ET\n"
         ).encode("ascii")
         final_streams.append(strm + footer)
 
@@ -3249,15 +3438,311 @@ def auto_triage_feedback(message: str) -> dict[str, str]:
     return base
 
 
-def send_feedback_to_discord(fb_item: dict[str, Any]) -> bool:
-    """Relays a submitted reviewer feedback entry to Discord via webhook or bot channel token."""
-    webhook_url = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
-    bot_token = os.environ.get("DISCORD_BOT_TOKEN", "").strip()
-    channel_id = os.environ.get("DISCORD_CHANNEL_ID", "").strip()
-    app_url = os.environ.get("PUBLIC_APP_URL", "").strip()
-    if not (webhook_url or (bot_token and channel_id)):
-        return False
+def get_smtp_config() -> dict[str, Any]:
+    host = os.environ.get("SMTP_HOST", "").strip()
+    port = int(os.environ.get("SMTP_PORT", "587") or "587")
+    tls = os.environ.get("SMTP_TLS", "1").strip().lower() not in ("0", "false", "no")
+    use_ssl = os.environ.get("SMTP_SSL", "0").strip().lower() in ("1", "true", "yes")
+    user = os.environ.get("SMTP_USER", "").strip()
+    pwd = os.environ.get("SMTP_PASS", "").strip()
+    from_addr = os.environ.get("SMTP_FROM", "").strip() or user
+    sender_name = os.environ.get("SMTP_SENDER_NAME", "").strip() or f"{COLLECTION_NAME} Library"
+    return {
+        "host": host,
+        "port": port,
+        "tls": tls,
+        "ssl": use_ssl,
+        "user": user,
+        "pass": pwd,
+        "from": from_addr,
+        "sender_name": sender_name,
+    }
 
+
+def is_smtp_configured() -> bool:
+    cfg = get_smtp_config()
+    return bool(cfg["host"] and cfg["from"] and (cfg["user"] and cfg["pass"] if "gmail" in cfg["host"].lower() else True))
+
+
+def send_feedback_update_email(
+    to_email: str,
+    reviewer_name: str,
+    original_feedback: str,
+    subject: str,
+    change_description: str,
+    change_link: str,
+) -> None:
+    cfg = get_smtp_config()
+    if not cfg["host"] or not cfg["from"]:
+        raise RuntimeError("SMTP is not configured on this server (set SMTP_HOST, SMTP_USER, SMTP_PASS, SMTP_FROM in .env)")
+    if not EMAIL_RE.fullmatch((to_email or "").strip()):
+        raise ValueError("Invalid recipient email address")
+
+    greeting_name = (reviewer_name or "").strip()
+    hi_line = f"Hi {greeting_name}," if greeting_name and greeting_name.lower() != "guest reviewer" else "Hi there,"
+    app_label = cfg["sender_name"]
+
+    plain_body = (
+        f"{hi_line}\n\n"
+        f"Thank you for reviewing the {app_label} and sharing your feedback! "
+        f"We've updated the site based on your input:\n\n"
+        f"WHAT CHANGED:\n{change_description.strip()}\n\n"
+        f"VIEW THE UPDATE:\n{change_link.strip()}\n\n"
+        f"---\n"
+        f"Your original feedback:\n\"{original_feedback.strip()}\"\n\n"
+        f"Feel free to explore the updated page and drop additional notes anytime.\n"
+        f"— {app_label}\n"
+    )
+
+    html_body = f"""<!DOCTYPE html>
+<html lang="en">
+<body style="margin:0;padding:24px 12px;background:#f4efe4;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;color:#152820;">
+  <div style="max-width:600px;margin:0 auto;background:#fcf9f2;border:1px solid #cdd8d1;border-radius:12px;overflow:hidden;box-shadow:0 8px 24px rgba(20,40,32,0.08);">
+    <div style="background:#0f3a2a;padding:18px 24px;color:#ecf8f2;">
+      <div style="font-family:monospace;font-size:11px;letter-spacing:0.08em;color:#86efac;text-transform:uppercase;">{html_mod.escape(app_label)} &bull; Site Update</div>
+      <div style="font-size:20px;font-weight:700;margin-top:4px;font-family:Georgia,serif;">Your Feedback Is Live</div>
+    </div>
+    <div style="padding:22px 24px;line-height:1.6;font-size:15px;">
+      <p style="margin:0 0 14px;">{html_mod.escape(hi_line)}</p>
+      <p style="margin:0 0 16px;color:#354f43;">Thank you for reviewing the library catalog and sharing your input. Here is what was updated on the site:</p>
+      <div style="background:#ffffff;border:1px solid #cdd8d1;border-left:4px solid #0f7a53;border-radius:6px;padding:14px 16px;margin:0 0 18px;white-space:pre-wrap;">{html_mod.escape(change_description.strip())}</div>
+      <div style="margin:20px 0 22px;">
+        <a href="{html_mod.escape(change_link.strip())}" style="display:inline-block;background:#0f7a53;color:#ffffff;text-decoration:none;font-weight:700;font-size:14px;padding:11px 20px;border-radius:8px;">View the Update &rarr;</a>
+        <div style="margin-top:8px;font-family:monospace;font-size:12px;color:#5f786c;word-break:break-all;">{html_mod.escape(change_link.strip())}</div>
+      </div>
+      <div style="border-top:1px dashed #cdd8d1;padding-top:14px;margin-top:16px;font-size:13px;color:#546b60;">
+        <div style="font-family:monospace;font-size:11px;text-transform:uppercase;letter-spacing:0.05em;margin-bottom:5px;color:#9a6700;">Your Original Feedback</div>
+        <blockquote style="margin:0;padding:8px 12px;background:#f6f1e6;border-radius:6px;font-style:italic;white-space:pre-wrap;">{html_mod.escape(original_feedback.strip())}</blockquote>
+      </div>
+    </div>
+  </div>
+</body>
+</html>"""
+
+    em = EmailMessage()
+    em["Subject"] = subject.strip()[:200]
+    from_addr = cfg["from"]
+    em["From"] = f"{app_label} <{from_addr}>" if app_label and "<" not in from_addr else from_addr
+    em["To"] = to_email.strip()
+    em.set_content(plain_body)
+    em.add_alternative(html_body, subtype="html")
+
+    if cfg["ssl"]:
+        with smtplib.SMTP_SSL(cfg["host"], cfg["port"], timeout=20) as smtp:
+            if cfg["user"] and cfg["pass"]:
+                smtp.login(cfg["user"], cfg["pass"])
+            smtp.send_message(em)
+    else:
+        with smtplib.SMTP(cfg["host"], cfg["port"], timeout=20) as smtp:
+            if cfg["tls"]:
+                smtp.starttls()
+            if cfg["user"] and cfg["pass"]:
+                smtp.login(cfg["user"], cfg["pass"])
+            smtp.send_message(em)
+
+
+def build_change_link(target_path: str = "/", change_id: str = "") -> str:
+    base = (os.environ.get("PUBLIC_APP_URL", "").strip() or f"http://127.0.0.1:{PORT}").rstrip("/")
+    raw_path = (target_path or "/").strip()
+    if not raw_path.startswith("/"):
+        raw_path = "/" + raw_path
+    parsed = urllib.parse.urlparse(raw_path)
+    qs = urllib.parse.parse_qs(parsed.query)
+    if change_id:
+        qs["change"] = [change_id]
+    new_q = urllib.parse.urlencode(qs, doseq=True)
+    path_part = parsed.path or "/"
+    return f"{base}{path_part}" + (f"?{new_q}" if new_q else "")
+
+
+def heuristic_compare_feedback_to_changelog(
+    fb_row: dict[str, Any],
+    changelog: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Deterministic requested-change vs site-changelog comparison fallback."""
+    fb_id = str(fb_row.get("id") or "")
+    req_text = str(fb_row.get("message") or "").strip()
+    req_ts = str(fb_row.get("created_at") or "")
+    stop = {
+        "the", "and", "for", "with", "that", "this", "from", "have", "would", "could",
+        "should", "please", "make", "page", "site", "when", "into", "your", "more", "some",
+        "very", "just", "like", "looks", "really", "also", "want", "need", "book", "books",
+    }
+
+    def toks(s: str) -> set[str]:
+        return {w for w in re.findall(r"[a-z0-9]{3,}", s.lower()) if w not in stop}
+
+    req_toks = toks(req_text)
+    best_entry: dict[str, Any] | None = None
+    best_score = 0.0
+    explicit_link = False
+
+    for chg in changelog:
+        if chg.get("feedback_id") and chg["feedback_id"] == fb_id:
+            best_entry = chg
+            best_score = 1.0
+            explicit_link = True
+            break
+        chg_toks = toks(f"{chg.get('title', '')} {chg.get('description', '')}")
+        if not req_toks or not chg_toks:
+            continue
+        inter = req_toks & chg_toks
+        if not inter:
+            continue
+        score = len(inter) / max(1, min(len(req_toks), len(chg_toks)))
+        # Prefer changelog entries recorded after the feedback was submitted
+        if req_ts and str(chg.get("created_at") or "") >= req_ts:
+            score = min(0.99, score + 0.12)
+        if score > best_score:
+            best_score = score
+            best_entry = chg
+
+    if explicit_link and best_entry:
+        status = "verified"
+        conf = 96
+        notes = f"Explicitly linked to site log entry '{best_entry['title']}' ({best_entry['id']})."
+    elif best_entry and best_score >= 0.42:
+        status = "verified"
+        conf = min(92, int(round(best_score * 100)))
+        notes = f"Matched reviewer request against site log entry '{best_entry['title']}' ({best_entry['id']})."
+    elif best_entry and best_score >= 0.22:
+        status = "partial"
+        conf = int(round(best_score * 100))
+        notes = f"Partial overlap with '{best_entry['title']}'; review the draft below to confirm accuracy before emailing."
+    else:
+        status = "unmatched"
+        conf = 0
+        best_entry = None
+        notes = "No matching entry was found in the Site Change Log yet. Record the shipped change in the Site Log below before emailing the reviewer."
+
+    if best_entry:
+        link = build_change_link(best_entry.get("target_path", "/"), best_entry["id"])
+        subject = f"Update on your {COLLECTION_NAME} feedback: {best_entry['title']}"
+        desc = f"{best_entry['title']} — {best_entry['description']}"
+        cid = best_entry["id"]
+        ctitle = best_entry["title"]
+    else:
+        link = build_change_link("/?changelog=1")
+        subject = f"Update on your {COLLECTION_NAME} library feedback"
+        desc = ""
+        cid = ""
+        ctitle = ""
+
+    return {
+        "match_status": status,
+        "confidence": conf,
+        "matched_change_id": cid,
+        "matched_change_title": ctitle,
+        "comparison_notes": notes,
+        "change_url": link,
+        "email_subject": subject,
+        "email_description": desc,
+    }
+
+
+def compare_feedback_with_site_log(fb_id: str) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]]]:
+    """Loads feedback, site_changelog, and activity_logs and runs fact-checked Gemini + fallback comparison."""
+    with DB_LOCK:
+        conn = get_db()
+        try:
+            row = conn.execute("SELECT * FROM reviewer_feedback WHERE id = ?", (fb_id,)).fetchone()
+            if not row:
+                raise FileNotFoundError(f"Feedback {fb_id} not found")
+            fb_row = dict(row)
+            changelog = list_changelog_entries(conn, limit=40)
+            act_rows = [
+                dict(r)
+                for r in conn.execute("SELECT ts, level, msg FROM activity_logs ORDER BY id DESC LIMIT 35").fetchall()
+            ]
+        finally:
+            conn.close()
+
+    fallback = heuristic_compare_feedback_to_changelog(fb_row, changelog)
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not api_key or not changelog:
+        return fb_row, fallback, changelog
+
+    chg_by_id = {c["id"]: c for c in changelog}
+    chg_text = "\n".join(
+        f"- ID={c['id']} | Date={c['created_at']} | LinkedFeedback={c['feedback_id'] or 'none'} | "
+        f"Title={c['title']} | Path={c['target_path']} | Description={c['description']}"
+        for c in changelog[:25]
+    )
+    act_text = "\n".join(f"- [{a['ts']}] {a['msg']}" for a in act_rows[:20])
+
+    prompt = (
+        "You are verifying whether a reviewer's requested change has actually been shipped according to the Site Change Log, "
+        "so we NEVER send inaccurate or hallucinated information in a follow-up email.\n\n"
+        f"REVIEWER REQUEST (ID={fb_row['id']}, submitted {fb_row['created_at']}):\n"
+        f"Reviewer: {fb_row['reviewer_name']}\n"
+        f"Viewing context: {fb_row.get('view_context') or 'n/a'}\n"
+        f"Open volume: {fb_row.get('book_title') or 'none'}\n"
+        f"Requested change: {fb_row['message']}\n\n"
+        f"SITE CHANGE LOG (newest first):\n{chg_text}\n\n"
+        f"RECENT CATALOG ACTIVITY LOGS:\n{act_text}\n\n"
+        "Strict rules:\n"
+        "1. Compare the Requested Change directly against the Site Change Log (and catalog activity logs if it was a specific book fix).\n"
+        "2. Set match_status='verified' ONLY if a specific recorded Site Change Log entry (or catalog activity) genuinely implements what was asked.\n"
+        "3. Set match_status='partial' if only part of the request is present in the log, and state strictly what actually shipped.\n"
+        "4. Set match_status='unmatched' if NO logged change addresses the request yet — do NOT invent unlogged changes.\n"
+        "5. If matched, set matched_change_id to the exact ID from SITE CHANGE LOG (or '' if unmatched).\n\n"
+        "Return ONLY valid JSON with exact keys:\n"
+        '{"match_status":"verified|partial|unmatched","confidence":0,"matched_change_id":"chg_... or empty",'
+        '"comparison_notes":"1-2 factual sentences comparing Requested Change vs Site Log entry",'
+        '"email_subject":"Friendly concise subject line",'
+        '"email_description":"Accurate 2-4 sentence explanation grounded ONLY in the matched site log change (or empty string if unmatched)"}'
+    )
+    payload = {
+        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+        "generationConfig": {"temperature": 0.1, "responseMimeType": "application/json"},
+    }
+    for model in ("models/gemini-3-flash-preview", "models/gemini-3.1-flash-lite"):
+        ep = f"https://generativelanguage.googleapis.com/v1beta/{model}:generateContent?key={api_key}"
+        try:
+            _, _, resp = http_json("POST", ep, headers={"Content-Type": "application/json"}, body=payload, timeout=10)
+            txt = resp["candidates"][0]["content"]["parts"][0]["text"].strip()
+            txt = re.sub(r"^```(?:json)?\s*|\s*```$", "", txt, flags=re.S).strip()
+            parsed = json.loads(txt)
+            if isinstance(parsed, dict):
+                ms = str(parsed.get("match_status") or "").strip().lower()
+                if ms not in ("verified", "partial", "unmatched"):
+                    ms = fallback["match_status"]
+                cid = str(parsed.get("matched_change_id") or "").strip()
+                matched_obj = chg_by_id.get(cid)
+                if not matched_obj and ms != "unmatched" and fallback.get("matched_change_id"):
+                    matched_obj = chg_by_id.get(fallback["matched_change_id"])
+                    cid = matched_obj["id"] if matched_obj else ""
+                conf = int(parsed.get("confidence", fallback["confidence"]) or 0)
+                conf = max(0, min(100, conf))
+                link = build_change_link(
+                    matched_obj["target_path"] if matched_obj else "/?changelog=1",
+                    cid if matched_obj else "",
+                )
+                return (
+                    fb_row,
+                    {
+                        "match_status": ms,
+                        "confidence": conf,
+                        "matched_change_id": cid if matched_obj else "",
+                        "matched_change_title": matched_obj["title"] if matched_obj else "",
+                        "comparison_notes": str(parsed.get("comparison_notes") or fallback["comparison_notes"]).strip(),
+                        "change_url": link,
+                        "email_subject": str(parsed.get("email_subject") or fallback["email_subject"]).strip()[:180],
+                        "email_description": str(parsed.get("email_description") or (fallback["email_description"] if ms != "unmatched" else "")).strip(),
+                    },
+                    changelog,
+                )
+        except Exception:
+            continue
+    return fb_row, fallback, changelog
+
+
+def _build_discord_feedback_payload(
+    fb_item: dict[str, Any],
+    *,
+    include_button: bool = True,
+    notified_change_title: str = "",
+) -> dict[str, Any]:
     sentiment_meta = {
         "praise": (0x10B981, "Looks Great"),
         "suggestion": (0xD97706, "Suggestion"),
@@ -3271,75 +3756,383 @@ def send_feedback_to_discord(fb_item: dict[str, Any]) -> bool:
         "feature_idea": "Exports & Features",
     }
     color, sent_label = sentiment_meta.get(str(fb_item.get("sentiment") or "suggestion"), (0xD97706, "Suggestion"))
+    if fb_item.get("notified_at"):
+        color = 0x10B981
     cat_label = category_meta.get(str(fb_item.get("category") or "general"), "General Feedback")
     reviewer = str(fb_item.get("reviewer_name") or "Guest Reviewer").strip() or "Guest Reviewer"
+    contact_email = str(fb_item.get("contact_email") or "").strip()
     view_ctx = str(fb_item.get("view_context") or "default").strip() or "default"
     headline = str(fb_item.get("headline") or "").strip()
-    embed_title = f"{headline}" if headline else f"Feedback from {reviewer}"
+    embed_title = headline if headline else f"Feedback from {reviewer}"
+    if fb_item.get("notified_at"):
+        embed_title = f"[Update Emailed] {embed_title}"
+    app_url = os.environ.get("PUBLIC_APP_URL", "").strip()
+
+    fields: list[dict[str, Any]] = [
+        {"name": "Reviewer", "value": reviewer[:100], "inline": True},
+        {"name": "Auto-Tag", "value": f"{sent_label} • {cat_label}", "inline": True},
+    ]
+    if contact_email:
+        fields.append({"name": "Contact Email", "value": contact_email[:120], "inline": False})
+    fields.append({"name": "Viewing", "value": view_ctx[:120], "inline": False})
+    if fb_item.get("book_title"):
+        fields.append({"name": "Open Volume", "value": str(fb_item["book_title"])[:256], "inline": False})
+    if fb_item.get("notified_at"):
+        note_txt = f"Emailed {contact_email} at {str(fb_item['notified_at'])[:19]} UTC"
+        if notified_change_title:
+            note_txt += f"\nMatched Site Log: {notified_change_title[:140]}"
+        fields.append({"name": "Update Notification", "value": note_txt, "inline": False})
 
     embed: dict[str, Any] = {
         "title": embed_title[:256],
         "description": str(fb_item.get("message") or "")[:3500],
         "color": color,
-        "fields": [
-            {"name": "Reviewer", "value": reviewer[:100], "inline": True},
-            {"name": "Auto-Tag", "value": f"{sent_label} • {cat_label}", "inline": True},
-            {"name": "Viewing", "value": view_ctx[:120], "inline": False},
-        ],
+        "fields": fields,
         "footer": {"text": f"{COLLECTION_NAME} • {fb_item.get('id', '')}"},
         "timestamp": fb_item.get("created_at") or now_iso(),
     }
     if app_url:
         embed["url"] = app_url
-    if fb_item.get("book_title"):
-        embed["fields"].append(
-            {"name": "Open Volume", "value": str(fb_item["book_title"])[:256], "inline": False}
-        )
 
     payload: dict[str, Any] = {
         "content": f"**New `{COLLECTION_NAME}` Feedback** from **{reviewer}**",
         "embeds": [embed],
     }
-    if webhook_url:
-        payload["username"] = f"{COLLECTION_NAME} Feedback"
-        target_url = webhook_url
-        headers = {
-            "User-Agent": "DiscordBot (PhotoBookCatalog, 1.1)",
-            "Content-Type": "application/json",
-        }
-    else:
-        target_url = f"https://discord.com/api/v10/channels/{channel_id}/messages"
-        headers = {
-            "User-Agent": "DiscordBot (PhotoBookCatalog, 1.1)",
-            "Content-Type": "application/json",
-            "Authorization": f"Bot {bot_token}",
-        }
 
+    if include_button and contact_email and fb_item.get("id"):
+        sig = sign_feedback_notify_token(str(fb_item["id"]))
+        notify_base = (app_url or f"http://127.0.0.1:{PORT}").rstrip("/")
+        notify_url = f"{notify_base}/api/feedback/{fb_item['id']}/notify?sig={sig}"
+        btn_label = (
+            f"Update Emailed to {reviewer[:24]} (Receipt)"
+            if fb_item.get("notified_at")
+            else f"Verify Site Log & Email {reviewer[:28]}"
+        )
+        payload["components"] = [
+            {
+                "type": 1,
+                "components": [
+                    {
+                        "type": 2,
+                        "style": 5,
+                        "label": btn_label[:80],
+                        "url": notify_url,
+                    }
+                ],
+            }
+        ]
+    return payload
+
+
+def _discord_http_request(method: str, url: str, headers: dict[str, str], payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
     body_bytes = json.dumps(payload).encode("utf-8")
     for attempt in range(2):
-        req = urllib.request.Request(target_url, data=body_bytes, headers=headers, method="POST")
+        req = urllib.request.Request(url, data=body_bytes, headers=headers, method=method)
         try:
             with urllib.request.urlopen(req, timeout=15) as resp:
-                if resp.status in (200, 201, 204):
-                    add_log(f"Relayed reviewer feedback {fb_item.get('id', '')} to Discord", "info")
-                    return True
+                raw = resp.read().decode("utf-8", errors="replace")
+                parsed = json.loads(raw) if raw.strip() else {}
+                return resp.status, parsed if isinstance(parsed, dict) else {}
         except urllib.error.HTTPError as exc:
+            raw = exc.read().decode("utf-8", errors="replace")
             if exc.code == 429 and attempt == 0:
                 retry_after = 2.0
                 try:
-                    err_j = json.loads(exc.read().decode("utf-8", errors="replace"))
-                    retry_after = min(max(float(err_j.get("retry_after", 2.0)), 0.5), 10.0)
+                    retry_after = min(max(float(json.loads(raw).get("retry_after", 2.0)), 0.5), 10.0)
                 except Exception:
                     pass
                 time.sleep(retry_after)
                 continue
-            raw = exc.read().decode("utf-8", errors="replace")[:240]
-            add_log(f"Discord relay HTTP {exc.code} for {fb_item.get('id', '')}: {raw}", "warn")
-            return False
-        except Exception as exc:
-            add_log(f"Discord relay error for {fb_item.get('id', '')}: {exc}", "warn")
-            return False
+            return exc.code, {"error": raw[:300]}
+    return 0, {"error": "request_failed"}
+
+
+def send_feedback_to_discord(fb_item: dict[str, Any]) -> bool:
+    """
+    Relays reviewer feedback to Discord. When contact_email is present,
+    attaches a native Discord ActionRow button pointing to the signed Site Log comparison & email page.
+    Tries Webhook (?wait=true&with_components=true) first, automatically falling back to DISCORD_BOT_TOKEN
+    if the webhook rejects components, and saves discord_message_id so the message can be live-updated after emailing.
+    """
+    webhook_url = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
+    bot_token = os.environ.get("DISCORD_BOT_TOKEN", "").strip()
+    channel_id = os.environ.get("DISCORD_CHANNEL_ID", "").strip()
+    if not (webhook_url or (bot_token and channel_id)):
+        return False
+
+    has_email = bool(str(fb_item.get("contact_email") or "").strip())
+    payload = _build_discord_feedback_payload(fb_item, include_button=has_email)
+
+    msg_id = ""
+    sent_via = ""
+
+    # Path 1: Discord Bot channel message (guaranteed components/button support + PATCH support when email is present)
+    # Path 2: Webhook with ?wait=true&with_components=true (preserves custom username)
+    if has_email and bot_token and channel_id:
+        bot_headers = {
+            "User-Agent": "DiscordBot (PhotoBookCatalog, 1.2)",
+            "Content-Type": "application/json",
+            "Authorization": f"Bot {bot_token}",
+        }
+        st, resp = _discord_http_request(
+            "POST", f"https://discord.com/api/v10/channels/{channel_id}/messages", bot_headers, payload
+        )
+        if st in (200, 201, 204):
+            msg_id = str(resp.get("id") or "")
+            sent_via = "bot"
+        else:
+            add_log(f"Discord bot post HTTP {st} ({resp.get('error', '')}), falling back to webhook", "warn")
+
+    if not sent_via and webhook_url:
+        wh_payload = dict(payload)
+        wh_payload["username"] = f"{COLLECTION_NAME} Feedback"
+        sep = "&" if "?" in webhook_url else "?"
+        wh_url = f"{webhook_url}{sep}wait=true" + ("&with_components=true" if has_email else "")
+        wh_headers = {
+            "User-Agent": "DiscordBot (PhotoBookCatalog, 1.2)",
+            "Content-Type": "application/json",
+        }
+        st, resp = _discord_http_request("POST", wh_url, wh_headers, wh_payload)
+        if st not in (200, 201, 204) and has_email:
+            # Non-app webhook may reject components; fall back cleanly without components
+            wh_no_btn = _build_discord_feedback_payload(fb_item, include_button=False)
+            wh_no_btn["username"] = f"{COLLECTION_NAME} Feedback"
+            st, resp = _discord_http_request("POST", f"{webhook_url}{sep}wait=true", wh_headers, wh_no_btn)
+        if st in (200, 201, 204):
+            msg_id = str(resp.get("id") or "")
+            sent_via = "webhook"
+
+    if not sent_via and bot_token and channel_id:
+        bot_headers = {
+            "User-Agent": "DiscordBot (PhotoBookCatalog, 1.2)",
+            "Content-Type": "application/json",
+            "Authorization": f"Bot {bot_token}",
+        }
+        st, resp = _discord_http_request(
+            "POST", f"https://discord.com/api/v10/channels/{channel_id}/messages", bot_headers, payload
+        )
+        if st in (200, 201, 204):
+            msg_id = str(resp.get("id") or "")
+            sent_via = "bot"
+
+    if sent_via:
+        if msg_id and fb_item.get("id"):
+            try:
+                with DB_LOCK:
+                    conn = get_db()
+                    try:
+                        conn.execute(
+                            "UPDATE reviewer_feedback SET discord_message_id = ?, discord_via = ? WHERE id = ?",
+                            (msg_id, sent_via, fb_item["id"]),
+                        )
+                        conn.commit()
+                    finally:
+                        conn.close()
+            except Exception:
+                pass
+        add_log(f"Relayed reviewer feedback {fb_item.get('id', '')} to Discord via {sent_via}", "info")
+        return True
     return False
+
+
+def update_discord_feedback_after_notify(fb_row: dict[str, Any], change_title: str = "") -> bool:
+    """Live-updates the original Discord feedback message to mark it Emailed."""
+    msg_id = str(fb_row.get("discord_message_id") or "").strip()
+    via = str(fb_row.get("discord_via") or "").strip()
+    if not msg_id:
+        return False
+    payload = _build_discord_feedback_payload(fb_row, include_button=True, notified_change_title=change_title)
+    if via == "bot":
+        bot_token = os.environ.get("DISCORD_BOT_TOKEN", "").strip()
+        channel_id = os.environ.get("DISCORD_CHANNEL_ID", "").strip()
+        if not (bot_token and channel_id):
+            return False
+        headers = {
+            "User-Agent": "DiscordBot (PhotoBookCatalog, 1.2)",
+            "Content-Type": "application/json",
+            "Authorization": f"Bot {bot_token}",
+        }
+        st, _ = _discord_http_request(
+            "PATCH", f"https://discord.com/api/v10/channels/{channel_id}/messages/{msg_id}", headers, payload
+        )
+        return st in (200, 201, 204)
+    if via == "webhook":
+        webhook_url = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
+        if not webhook_url:
+            return False
+        base_wh = webhook_url.split("?")[0].rstrip("/")
+        headers = {
+            "User-Agent": "DiscordBot (PhotoBookCatalog, 1.2)",
+            "Content-Type": "application/json",
+        }
+        st, _ = _discord_http_request("PATCH", f"{base_wh}/messages/{msg_id}?with_components=true", headers, payload)
+        return st in (200, 201, 204)
+    return False
+
+
+def render_feedback_notify_page(
+    fb_row: dict[str, Any],
+    comparison: dict[str, Any],
+    changelog: list[dict[str, Any]],
+    sig: str,
+    banner_msg: str = "",
+    banner_kind: str = "ok",
+) -> bytes:
+    """Renders the HMAC-authenticated Requested Change vs Site Log Comparison & 1-Click Email Dispatch Page."""
+    status = comparison.get("match_status", "unmatched")
+    conf = comparison.get("confidence", 0)
+    status_badge = {
+        "verified": ("#0f7a53", "#e6f5ee", f"VERIFIED SITE LOG MATCH ({conf}%)"),
+        "partial": ("#9a6700", "#fef3d6", f"PARTIAL SITE LOG MATCH ({conf}%) — REVIEW DRAFT"),
+        "unmatched": ("#be123c", "#fde8ee", "NO MATCHING SITE LOG ENTRY YET — RECORD CHANGE FIRST"),
+    }.get(status, ("#9a6700", "#fef3d6", status.upper()))
+
+    fb_id = html_mod.escape(fb_row["id"])
+    sig_esc = html_mod.escape(sig)
+    reviewer_esc = html_mod.escape(fb_row.get("reviewer_name") or "Guest Reviewer")
+    email_esc = html_mod.escape(fb_row.get("contact_email") or "")
+    req_esc = html_mod.escape(fb_row.get("message") or "")
+    notified_at = str(fb_row.get("notified_at") or "")
+    smtp_ok = is_smtp_configured()
+
+    chg_options = ['<option value="">— Select a Site Change Log entry to populate email —</option>']
+    chg_json_map: dict[str, dict[str, str]] = {}
+    for c in changelog:
+        sel = "selected" if c["id"] == comparison.get("matched_change_id") else ""
+        chg_options.append(
+            f'<option value="{html_mod.escape(c["id"])}" {sel}>[{html_mod.escape(c["version_tag"] or c["created_at"][:10])}] {html_mod.escape(c["title"])}</option>'
+        )
+        chg_json_map[c["id"]] = {
+            "title": c["title"],
+            "description": f"{c['title']} — {c['description']}",
+            "url": build_change_link(c.get("target_path", "/"), c["id"]),
+            "subject": f"Update on your {COLLECTION_NAME} feedback: {c['title']}",
+        }
+
+    banner_html = ""
+    if banner_msg:
+        bg = "#e6f5ee" if banner_kind == "ok" else "#fde8ee"
+        fg = "#0f7a53" if banner_kind == "ok" else "#be123c"
+        banner_html = f'<div style="padding:12px 15px;border-radius:9px;background:{bg};border:1px solid {fg};color:{fg};font-weight:700;margin-bottom:16px;">{html_mod.escape(banner_msg)}</div>'
+
+    already_sent_html = ""
+    if notified_at:
+        already_sent_html = (
+            f'<div style="padding:11px 14px;border-radius:9px;background:#e6f5ee;border:1px solid #0f7a53;color:#0f5132;margin-bottom:14px;font-size:13px;">'
+            f'<strong>Already Notified:</strong> Email sent to <code>{email_esc}</code> on <code>{html_mod.escape(notified_at[:19])} UTC</code>.'
+            f'</div>'
+        )
+
+    smtp_warn_html = ""
+    if not smtp_ok:
+        smtp_warn_html = '<div style="padding:11px 14px;border-radius:9px;background:#fde8ee;border:1px solid #be123c;color:#be123c;margin-bottom:14px;font-size:13px;"><strong>SMTP Not Configured:</strong> Set <code>SMTP_HOST</code>, <code>SMTP_USER</code>, <code>SMTP_PASS</code>, and <code>SMTP_FROM</code> in <code>.env</code> to send emails.</div>'
+
+    html_doc = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="robots" content="noindex, nofollow, noarchive">
+  <title>Verify Site Log &amp; Email Reviewer // {html_mod.escape(COLLECTION_NAME)}</title>
+  <style>
+    * {{ box-sizing: border-box; }}
+    body {{ margin:0; padding:24px 16px 64px; background:#f4efe4; color:#152820; font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif; line-height:1.5; }}
+    .wrap {{ max-width:920px; margin:0 auto; }}
+    .card {{ background:#fcf9f2; border:1px solid rgba(24,78,56,0.22); border-radius:12px; padding:20px; margin-bottom:16px; box-shadow:0 10px 26px rgba(20,40,32,0.08); }}
+    .hdr {{ display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:10px; margin-bottom:14px; }}
+    .badge {{ display:inline-block; padding:5px 11px; border-radius:999px; font-family:monospace; font-size:12px; font-weight:700; color:{status_badge[0]}; background:{status_badge[1]}; border:1px solid {status_badge[0]}; }}
+    .grid2 {{ display:grid; grid-template-columns:repeat(auto-fit, minmax(300px, 1fr)); gap:14px; margin-bottom:16px; }}
+    .box {{ background:#ffffff; border:1px solid rgba(24,78,56,0.18); border-radius:9px; padding:14px; }}
+    .lbl {{ display:block; font-family:monospace; font-size:11px; text-transform:uppercase; letter-spacing:0.06em; color:#5a7467; margin-bottom:5px; font-weight:700; }}
+    input, textarea, select {{ width:100%; padding:9px 11px; border-radius:7px; border:1px solid rgba(24,78,56,0.28); background:#ffffff; color:#152820; font-size:14px; font-family:inherit; margin-bottom:10px; }}
+    textarea {{ min-height:110px; resize:vertical; }}
+    .btn {{ cursor:pointer; display:inline-flex; align-items:center; gap:7px; padding:10px 18px; border-radius:8px; border:1px solid #0f7a53; background:#0f7a53; color:#ffffff; font-family:monospace; font-weight:700; font-size:13px; text-decoration:none; }}
+    .btn:hover:not(:disabled) {{ filter:brightness(1.07); }}
+    .btn:disabled {{ opacity:0.5; cursor:not-allowed; }}
+    .btn-sec {{ background:#f6f1e6; color:#152820; border-color:rgba(24,78,56,0.3); }}
+    pre {{ white-space:pre-wrap; font-family:inherit; margin:0; font-size:14px; }}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="hdr">
+      <div>
+        <div style="font-family:monospace;font-size:11px;color:#5a7467;letter-spacing:0.06em;">{html_mod.escape(COLLECTION_NAME.upper())} // FEEDBACK &harr; SITE LOG VERIFICATION</div>
+        <h1 style="margin:3px 0 0;font-family:Georgia,serif;font-size:26px;">Verify Change &amp; Email Reviewer</h1>
+      </div>
+      <span class="badge">{html_mod.escape(status_badge[2])}</span>
+    </div>
+
+    {banner_html}
+    {already_sent_html}
+    {smtp_warn_html}
+
+    <div class="grid2">
+      <div class="box">
+        <span class="lbl">1. Reviewer's Requested Change</span>
+        <div style="font-size:13px;color:#4a6357;margin-bottom:8px;">
+          <strong>{reviewer_esc}</strong> &bull; <code>{email_esc or 'No email provided'}</code><br>
+          Submitted {html_mod.escape(str(fb_row.get('created_at', ''))[:19])} UTC &bull; View: {html_mod.escape(str(fb_row.get('view_context') or 'default'))}
+        </div>
+        <pre style="background:#f6f1e6;padding:10px 12px;border-radius:7px;border-left:3px solid #9a6700;">{req_esc}</pre>
+      </div>
+      <div class="box">
+        <span class="lbl">2. Site Log Comparison Audit</span>
+        <div style="font-size:14px;margin-bottom:8px;"><strong>{html_mod.escape(comparison.get('matched_change_title') or 'No Matched Site Log Entry Yet')}</strong></div>
+        <div style="font-size:13px;color:#354f43;background:#f6f1e6;padding:10px 12px;border-radius:7px;border-left:3px solid {status_badge[0]};">
+          {html_mod.escape(comparison.get('comparison_notes') or '')}
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <span class="lbl">3. Review &amp; Send Verified Update Email</span>
+      <form method="POST" action="/api/feedback/{fb_id}/notify?sig={sig_esc}">
+        <input type="hidden" name="action" value="send_email">
+        <label class="lbl" for="chgSelect">Match Against Specific Site Change Log Entry</label>
+        <select id="chgSelect" name="change_id" onchange="applyChangelogSelection(this.value)">
+          {''.join(chg_options)}
+        </select>
+        <label class="lbl" for="emSubj">Email Subject</label>
+        <input id="emSubj" name="subject" required value="{html_mod.escape(comparison.get('email_subject') or '')}">
+        <label class="lbl" for="emLink">Direct Link to Shipped Change</label>
+        <input id="emLink" name="change_url" required value="{html_mod.escape(comparison.get('change_url') or build_change_link('/'))}">
+        <label class="lbl" for="emDesc">Verified Description of Change Made (sent to {email_esc})</label>
+        <textarea id="emDesc" name="description" required placeholder="Describe the verified change made on the site...">{html_mod.escape(comparison.get('email_description') or '')}</textarea>
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
+          <a class="btn btn-sec" href="{html_mod.escape(build_change_link('/'))}">&larr; Open Library</a>
+          <button class="btn" type="submit" {'' if (email_esc and smtp_ok) else 'disabled'}>&#9993; {'RE-SEND UPDATE EMAIL' if notified_at else 'CONFIRM &amp; EMAIL REVIEWER NOW'}</button>
+        </div>
+      </form>
+    </div>
+
+    <details class="card" {'open' if status == 'unmatched' else ''}>
+      <summary style="cursor:pointer;font-family:monospace;font-size:12px;font-weight:700;color:#0f7a53;">+ RECORD A NEW SITE LOG CHANGE &amp; RE-COMPARE</summary>
+      <form method="POST" action="/api/feedback/{fb_id}/notify?sig={sig_esc}" style="margin-top:12px;">
+        <input type="hidden" name="action" value="add_changelog">
+        <label class="lbl">Change Title</label>
+        <input name="title" required placeholder="e.g. Added Page Count Sort to Archival Ledger">
+        <label class="lbl">What Changed on the Site</label>
+        <textarea name="description" required placeholder="Clear description of the shipped update so the verification match and reviewer email stay 100% accurate..."></textarea>
+        <label class="lbl">Target Page Path / View (optional)</label>
+        <input name="target_path" value="/?view=gallery" placeholder="/?view=ledger">
+        <button class="btn btn-sec" type="submit">SAVE TO SITE LOG &amp; RE-VERIFY MATCH</button>
+      </form>
+    </details>
+  </div>
+  <script>
+    const CHG_MAP = {json.dumps(chg_json_map)};
+    function applyChangelogSelection(cid) {{
+      const entry = CHG_MAP[cid];
+      if (!entry) return;
+      document.getElementById('emSubj').value = entry.subject;
+      document.getElementById('emLink').value = entry.url;
+      document.getElementById('emDesc').value = entry.description;
+    }}
+  </script>
+</body>
+</html>"""
+    return html_doc.encode("utf-8")
 
 
 def dispatch_feedback_to_discord_async(fb_item: dict[str, Any]) -> None:
@@ -3372,7 +4165,7 @@ def dispatch_feedback_to_discord_async(fb_item: dict[str, Any]) -> None:
 # HTTP Server & REST API
 # ---------------------------------------------------------------------------
 
-class CatalogHandler(BaseHTTPRequestHandler):
+class HLibHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def log_message(self, fmt: str, *args: Any) -> None:
@@ -3421,8 +4214,12 @@ class CatalogHandler(BaseHTTPRequestHandler):
             raise ValueError(f"Request body exceeds {MAX_POST_BYTES // (1024 * 1024)} MiB limit")
         if length <= 0:
             return {}
-        raw = self.rfile.read(length)
-        parsed = json.loads(raw.decode("utf-8"))
+        raw = self.rfile.read(length).decode("utf-8", errors="replace")
+        ctype = (self.headers.get("Content-Type") or "").lower()
+        if "application/x-www-form-urlencoded" in ctype:
+            qs = urllib.parse.parse_qs(raw, keep_blank_values=True)
+            return {k: v[0] if v else "" for k, v in qs.items()}
+        parsed = json.loads(raw)
         if not isinstance(parsed, dict):
             raise ValueError("JSON body must be an object")
         return parsed
@@ -3475,10 +4272,12 @@ class CatalogHandler(BaseHTTPRequestHandler):
                 "latest": snaps[0] if snaps else None,
             },
             "feedback": catalog.get("feedback") or [],
+            "changelog": catalog.get("changelog") or [],
             "feedback_summary": {
                 "total": len(catalog.get("feedback") or []),
                 "open_count": sum(1 for f in (catalog.get("feedback") or []) if f.get("status") == "open"),
                 "discord_configured": is_discord_configured(),
+                "smtp_configured": is_smtp_configured(),
             },
         }
 
@@ -3508,10 +4307,31 @@ class CatalogHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True, "snapshots": SnapshotManager.list_snapshots()})
                 return
 
+            if path == "/api/changelog":
+                with DB_LOCK:
+                    entries = list_changelog_entries(limit=60)
+                self._send_json({"ok": True, "changelog": entries})
+                return
+
             if path == "/api/feedback":
                 with DB_LOCK:
                     cat = get_full_catalog()
                 self._send_json({"ok": True, "feedback": cat.get("feedback") or []})
+                return
+
+            m_fb_notify = re.fullmatch(r"/api/feedback/(fb_[0-9a-f]+)/notify", path)
+            if m_fb_notify:
+                fid = m_fb_notify.group(1)
+                sig = (qs.get("sig", [""])[0] or "").strip()
+                if not verify_feedback_notify_token(fid, sig):
+                    self._send_json({"ok": False, "error": "Invalid or missing signature"}, 403)
+                    return
+                fb_row, comparison, changelog = compare_feedback_with_site_log(fid)
+                if (qs.get("format", [""])[0] or "").lower() == "json":
+                    self._send_json({"ok": True, "feedback": fb_row, "comparison": comparison, "changelog": changelog})
+                    return
+                page_bytes = render_feedback_notify_page(fb_row, comparison, changelog, sig)
+                self._send_bytes(page_bytes, "text/html; charset=utf-8", cache_control="no-store")
                 return
 
             if path == "/api/feedback/export":
@@ -3948,6 +4768,9 @@ class CatalogHandler(BaseHTTPRequestHandler):
                 if len(message) > 3000:
                     raise ValueError("Feedback message must be 3000 characters or fewer")
                 reviewer_name = str(body.get("reviewer_name") or "").strip()[:64] or "Guest Reviewer"
+                contact_email = str(body.get("contact_email") or "").strip()[:160]
+                if contact_email and not EMAIL_RE.fullmatch(contact_email):
+                    raise ValueError("Please enter a valid contact email address (or leave it blank)")
                 category = str(body.get("category") or "general").strip().lower()
                 if category not in VALID_FEEDBACK_CATEGORIES:
                     category = "general"
@@ -3971,20 +4794,24 @@ class CatalogHandler(BaseHTTPRequestHandler):
                         conn.execute(
                             """
                             INSERT INTO reviewer_feedback (
-                                id, reviewer_name, category, sentiment, view_context,
+                                id, reviewer_name, contact_email, category, sentiment, view_context,
                                 book_id, book_title, message, status, created_at
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', ?)
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?)
                             """,
-                            (fb_id, reviewer_name, category, sentiment, view_context, book_id, book_title, message, ts),
+                            (fb_id, reviewer_name, contact_email, category, sentiment, view_context, book_id, book_title, message, ts),
                         )
                         conn.commit()
                     finally:
                         conn.close()
-                add_log(f"Reviewer feedback submitted by {reviewer_name} [{category}]", "info")
+                add_log(
+                    f"Reviewer feedback submitted by {reviewer_name} ({'with email' if contact_email else 'no email'})",
+                    "info",
+                )
                 note_edit_for_milestone_snapshot("Reviewer feedback checkpoint")
                 fb_item = {
                     "id": fb_id,
                     "reviewer_name": reviewer_name,
+                    "contact_email": contact_email,
                     "category": category,
                     "sentiment": sentiment,
                     "view_context": view_context,
@@ -3995,7 +4822,95 @@ class CatalogHandler(BaseHTTPRequestHandler):
                     "created_at": ts,
                 }
                 dispatch_feedback_to_discord_async(fb_item)
-                self._send_json({"ok": True, "feedback_item": fb_item, "bootstrap": self._bootstrap_payload()})
+                public_item = {k: v for k, v in fb_item.items() if k != "contact_email"}
+                public_item["has_email"] = bool(contact_email)
+                self._send_json({"ok": True, "feedback_item": public_item, "bootstrap": self._bootstrap_payload()})
+                return
+
+            m_fb_notify_post = re.fullmatch(r"/api/feedback/(fb_[0-9a-f]+)/notify", path)
+            if m_fb_notify_post:
+                fid = m_fb_notify_post.group(1)
+                qs_post = urllib.parse.parse_qs(parsed.query)
+                sig = (qs_post.get("sig", [""])[0] or str(body.get("sig") or "")).strip()
+                if not verify_feedback_notify_token(fid, sig):
+                    self._send_json({"ok": False, "error": "Invalid or missing signature"}, 403)
+                    return
+
+                action = str(body.get("action") or "send_email").strip().lower()
+                if action == "add_changelog":
+                    chg = add_changelog_entry(
+                        title=str(body.get("title") or ""),
+                        description=str(body.get("description") or ""),
+                        target_path=str(body.get("target_path") or "/"),
+                        feedback_id=fid,
+                    )
+                    fb_row, comparison, changelog = compare_feedback_with_site_log(fid)
+                    page_bytes = render_feedback_notify_page(
+                        fb_row,
+                        comparison,
+                        changelog,
+                        sig,
+                        banner_msg=f"Recorded '{chg['title']}' in the Site Change Log and re-verified match!",
+                        banner_kind="ok",
+                    )
+                    self._send_bytes(page_bytes, "text/html; charset=utf-8", cache_control="no-store")
+                    return
+
+                # Send verified update email to reviewer
+                fb_row, comparison, changelog = compare_feedback_with_site_log(fid)
+                to_email = str(fb_row.get("contact_email") or "").strip()
+                if not to_email:
+                    raise ValueError("This reviewer did not provide a contact email address")
+                subject = str(body.get("subject") or comparison.get("email_subject") or "").strip()
+                desc = str(body.get("description") or comparison.get("email_description") or "").strip()
+                link = str(body.get("change_url") or comparison.get("change_url") or build_change_link("/")).strip()
+                change_id = str(body.get("change_id") or comparison.get("matched_change_id") or "").strip()
+                if not subject or not desc:
+                    raise ValueError("Both email subject and verified change description are required")
+
+                send_feedback_update_email(
+                    to_email=to_email,
+                    reviewer_name=str(fb_row.get("reviewer_name") or "Guest Reviewer"),
+                    original_feedback=str(fb_row.get("message") or ""),
+                    subject=subject,
+                    change_description=desc,
+                    change_link=link,
+                )
+                ts_sent = now_iso()
+                with DB_LOCK:
+                    conn = get_db()
+                    try:
+                        conn.execute(
+                            """
+                            UPDATE reviewer_feedback
+                            SET status = 'resolved', notified_at = ?, notified_change_id = ?, notified_summary = ?
+                            WHERE id = ?
+                            """,
+                            (ts_sent, change_id, desc[:600], fid),
+                        )
+                        conn.commit()
+                    finally:
+                        conn.close()
+                fb_row["notified_at"] = ts_sent
+                fb_row["notified_change_id"] = change_id
+                fb_row["status"] = "resolved"
+                matched_title = next((c["title"] for c in changelog if c["id"] == change_id), comparison.get("matched_change_title", ""))
+                update_discord_feedback_after_notify(fb_row, change_title=matched_title)
+                add_log(f"Emailed verified site update to {fb_row['reviewer_name']} ({mask_email(to_email)}) for {fid}", "success")
+
+                ctype = (self.headers.get("Content-Type") or "").lower()
+                if "application/json" in ctype:
+                    self._send_json({"ok": True, "notified_at": ts_sent, "change_id": change_id})
+                    return
+                page_bytes = render_feedback_notify_page(
+                    fb_row,
+                    comparison,
+                    changelog,
+                    sig,
+                    banner_msg=f"Sent verified update email to {to_email} and updated the Discord comment!",
+                    banner_kind="ok",
+                )
+                self._send_bytes(page_bytes, "text/html; charset=utf-8", cache_control="no-store")
                 return
 
             m_rest = re.fullmatch(r"/api/snapshots/(snap_[0-9a-zA-Z_]+)/restore", path)
@@ -4244,6 +5159,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--data-dir", default=str(DATA_DIR), help="Persistent database, photos & snapshots directory")
     p.add_argument("--collection-name", default=COLLECTION_NAME, help="Default album/collection display name")
     p.add_argument("--static-dir", default="", help="Optional directory to serve index.html/static assets directly")
+    p.add_argument("--log-change-title", default="", help="Record a Site Change Log title and exit")
+    p.add_argument("--log-change-desc", default="", help="Description for --log-change-title")
+    p.add_argument("--log-change-path", default="/", help="Deep-link path for --log-change-title (e.g. /?view=shelf)")
+    p.add_argument("--log-change-version", default="", help="Optional version tag for --log-change-title")
+    p.add_argument("--log-change-feedback", default="", help="Optional feedback ID linked to this site change")
     return p.parse_args(argv)
 
 
@@ -4256,16 +5176,28 @@ def main(argv: list[str] | None = None) -> None:
     COLLECTION_NAME = args.collection_name.strip() or "my-books"
     if args.static_dir:
         STATIC_DIR = Path(args.static_dir).resolve()
-    elif (BASE_DIR / "index.html").exists() and os.environ.get("SERVE_STATIC", "1") in ("1", "true", "True"):
+    elif (BASE_DIR / "index.html").exists() and os.environ.get("SERVE_STATIC", "0") in ("1", "true", "True"):
         STATIC_DIR = BASE_DIR
 
     init_db()
+
+    if args.log_change_title:
+        entry = add_changelog_entry(
+            title=args.log_change_title,
+            description=args.log_change_desc or args.log_change_title,
+            target_path=args.log_change_path,
+            version_tag=args.log_change_version,
+            feedback_id=args.log_change_feedback,
+        )
+        print(json.dumps({"ok": True, "changelog_entry": entry}, indent=2))
+        return
+
     SnapshotManager.ensure_baseline()
 
     t = threading.Thread(target=_background_poller_loop, name="gphotos-poller", daemon=True)
     t.start()
 
-    srv = ThreadingHTTPServer((BIND_HOST, PORT), CatalogHandler)
+    srv = ThreadingHTTPServer((BIND_HOST, PORT), HLibHandler)
     add_log(
         f"Photo Book Inventory Server listening on http://{BIND_HOST}:{PORT} (collection={COLLECTION_NAME}, data={DATA_DIR})",
         "success",
