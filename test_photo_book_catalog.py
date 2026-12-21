@@ -457,6 +457,140 @@ class TestPhotoBookInventory(unittest.TestCase):
         self.assertIn('id="fbEmail"', panel_html)
         self.assertIn('id="fbMessage"', panel_html)
         self.assertNotIn("<select", panel_html)
+        self.assertIn('data-theme="parchment"', html)
+        for token in ('id="btnOpenCamera"', 'id="cameraStage"', 'id="uploadAutoAlign"', 'id="btnRealignBook"'):
+            self.assertIn(token, html)
+
+    def test_book_photo_background_trim_and_square_alignment(self) -> None:
+        ffmpeg = shutil.which("ffmpeg")
+        magick = shutil.which("magick") or shutil.which("convert")
+        if not (ffmpeg or magick):
+            self.skipTest("Neither ffmpeg nor ImageMagick installed for perspective warp test")
+
+        # 1. Generate synthetic 640x480 image: warm wood-like background with a tilted, off-center green book rectangle
+        if ffmpeg:
+            src_tilted = subprocess.check_output(
+                [
+                    ffmpeg, "-hide_banner", "-loglevel", "error",
+                    "-f", "lavfi", "-i",
+                    "color=c=#8b6f4e:s=640x480:d=1,"
+                    "drawbox=x=180:y=80:w=220:h=300:c=#1d5e3c:t=fill,"
+                    "drawbox=x=200:y=105:w=180:h=50:c=#f5efe2:t=fill,"
+                    "rotate=angle=0.14:fillcolor=#8b6f4e",
+                    "-frames:v", "1", "-pix_fmt", "yuvj420p", "-f", "image2pipe", "-vcodec", "mjpeg", "-",
+                ]
+            )
+            # Landscape 480x360 image with a 90-deg sideways book (book top edge on RIGHT -> RED corner at top-right)
+            src_sideways = subprocess.check_output(
+                [
+                    ffmpeg, "-hide_banner", "-loglevel", "error",
+                    "-f", "lavfi", "-i",
+                    "color=c=#666666:s=480x360:d=1,"
+                    "drawbox=x=100:y=40:w=320:h=260:c=#eeeeee:t=fill,"
+                    "drawbox=x=340:y=40:w=80:h=80:c=red:t=fill,"
+                    "drawbox=x=340:y=220:w=80:h=80:c=green:t=fill,"
+                    "drawbox=x=100:y=40:w=80:h=80:c=blue:t=fill,"
+                    "drawbox=x=100:y=220:w=80:h=80:c=yellow:t=fill",
+                    "-frames:v", "1", "-pix_fmt", "yuvj420p", "-f", "image2pipe", "-vcodec", "mjpeg", "-",
+                ]
+            )
+        else:
+            src_tilted = subprocess.check_output(
+                [
+                    magick, "-size", "640x480", "xc:#8b6f4e",
+                    "-fill", "#1d5e3c", "-draw", "rectangle 180,80 400,380",
+                    "-fill", "#f5efe2", "-draw", "rectangle 200,105 380,155",
+                    "-background", "#8b6f4e", "-rotate", "8", "-gravity", "center", "-extent", "640x480",
+                    "-interlace", "none", "jpeg:-",
+                ]
+            )
+            src_sideways = subprocess.check_output(
+                [
+                    magick, "-size", "480x360", "xc:#666666",
+                    "-fill", "#eeeeee", "-draw", "rectangle 100,40 420,300",
+                    "-fill", "red", "-draw", "rectangle 340,40 420,120",
+                    "-fill", "lime", "-draw", "rectangle 340,220 420,300",
+                    "-fill", "blue", "-draw", "rectangle 100,40 180,120",
+                    "-fill", "yellow", "-draw", "rectangle 100,220 180,300",
+                    "-interlace", "none", "jpeg:-",
+                ]
+            )
+
+        # Part A: Local CV fallback (GEMINI_API_KEY unset) trims background, squares tilt, preserves _orig.jpg & supports revert
+        with mock.patch.dict(os.environ, {"GEMINI_API_KEY": ""}):
+            ph = server.store_photo_bytes(src_tilted, auto_align=True)
+        self.assertEqual(ph["align_status"], "aligned")
+        self.assertTrue((server.photos_dir() / f"{ph['id']}_orig.jpg").exists())
+        w_al, h_al, comps, is_base = server.parse_jpeg_info(ph["full_bytes"])
+        self.assertEqual(comps, 3)
+        self.assertTrue(is_base)
+        self.assertLess(w_al * h_al, 640 * 480)
+        self.assertGreater(h_al, w_al)  # Upright rectangular book proportions preserved
+
+        # Insert into DB and test cache-busted ?v= URL and revert -> restore 640x480 original
+        bk_id = self._insert_sample_books()[0]
+        with server.DB_LOCK:
+            conn = server.get_db()
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO book_photos (
+                        id, book_id, gphoto_media_id, source_url, file_name, thumb_name,
+                        width, height, photo_role, sort_order, captured_ts_ms, sha256, align_status, created_at
+                    ) VALUES (?, ?, NULL, '', ?, ?, ?, ?, 'cover', 5, 0, ?, ?, ?)
+                    """,
+                    (ph["id"], bk_id, ph["file_name"], ph["thumb_name"], ph["width"], ph["height"], ph["sha256"], ph["align_status"], server.now_iso()),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+        cat_before = server.get_full_catalog()
+        p_before = [p for p in [b for b in cat_before["books"] if b["id"] == bk_id][0]["photos"] if p["id"] == ph["id"]][0]
+        self.assertEqual(p_before["align_status"], "aligned")
+        self.assertTrue(p_before["has_original"])
+        self.assertIn("?v=", p_before["url"])
+        self.assertIn("thumb=1&v=", p_before["thumb_url"])
+
+        rev = server.realign_stored_photo(ph["id"], mode="revert")
+        self.assertEqual(rev["align_status"], "original")
+        self.assertEqual((rev["width"], rev["height"]), (640, 480))
+        self.assertNotEqual(rev["sha256"], ph["sha256"])
+
+        cat_after = server.get_full_catalog()
+        p_after = [p for p in [b for b in cat_after["books"] if b["id"] == bk_id][0]["photos"] if p["id"] == ph["id"]][0]
+        self.assertNotEqual(p_after["url"], p_before["url"])
+
+        # Part B: Mocked Gemini Vision 4-corner + sideways book_top_edge_in_photo='right' cyclic-shift rectification
+        fake_geom = {
+            "book_detected": True,
+            "confidence": 0.99,
+            "book_top_edge_in_photo": "right",
+            "image_top_left": {"x": 208, "y": 111},
+            "image_top_right": {"x": 875, "y": 111},
+            "image_bottom_right": {"x": 875, "y": 833},
+            "image_bottom_left": {"x": 208, "y": 833},
+        }
+        with mock.patch.dict(os.environ, {"GEMINI_API_KEY": "fake-key"}), \
+             mock.patch.object(server, "_call_gemini_json", return_value=(fake_geom, "models/gemini-3-flash-preview")):
+            ph_rot = server.store_photo_bytes(src_sideways, auto_align=True)
+
+        self.assertEqual(ph_rot["align_status"], "aligned")
+        self.assertEqual(ph_rot["align_meta"].get("top_edge"), "right")
+        rw, rh, r_comps, r_base = server.parse_jpeg_info(ph_rot["full_bytes"])
+        self.assertEqual(r_comps, 3)
+        self.assertTrue(r_base)
+        # Landscape 320x260 sideways book rotated 90 deg CCW becomes portrait (width ~260, height ~320 -> rh > rw)
+        self.assertGreater(rh, rw)
+        # Verify sideways image_top_right (RED) landed at upright TOP-LEFT of rectified output!
+        dec = server._decode_small_rgb24(ph_rot["full_bytes"], max_dim=120)
+        self.assertIsNotNone(dec)
+        sw, sh, rgb = dec
+        off_tl = (10 * sw + 10) * 3
+        r_tl, g_tl, b_tl = rgb[off_tl], rgb[off_tl + 1], rgb[off_tl + 2]
+        self.assertGreater(r_tl, 180)
+        self.assertLess(g_tl, 80)
+        self.assertLess(b_tl, 80)
 
 
 if __name__ == "__main__":

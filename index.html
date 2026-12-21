@@ -1,17 +1,17 @@
 <!DOCTYPE html>
-<html lang="en" data-theme="parchment">
+<html lang="en" data-theme="parchment" data-layout="04-aol">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Photo Book Catalog // AI Vision &amp; ISBN Library Vault</title>
   <meta name="robots" content="noindex, nofollow, noarchive">
-  <meta name="theme-color" content="#f4efe4" id="metaThemeColor">
+  <meta name="theme-color" content="#e6d8b9" id="metaThemeColor">
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
   <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png">
   <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,600;0,700;1,600&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Archivo+Narrow:wght@600;700&family=Cinzel:wght@600;700;800&family=Cormorant+Garamond:ital,wght@0,600;0,700;1,600&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Montserrat:wght@600;700;800;900&family=Oswald:wght@500;600;700&family=VT323&display=swap" rel="stylesheet">
   <style>
     :root {
       --bg: #040a08;
@@ -285,10 +285,14 @@
     }
     .book-card:hover { transform: translateY(-3px); border-color: var(--emerald); }
     .cover-stage {
-      position: relative; aspect-ratio: 3 / 4; background: var(--input-bg);
-      overflow: hidden; display: flex; align-items: center; justify-content: center;
+      position: relative; aspect-ratio: 3 / 4; background: var(--panel-soft);
+      padding: 10px; overflow: hidden; display: flex; align-items: center; justify-content: center;
     }
-    .cover-stage img { width: 100%; height: 100%; object-fit: cover; transition: transform 0.25s ease; }
+    .cover-stage img {
+      width: auto; height: auto; max-width: 100%; max-height: 100%;
+      object-fit: contain; margin: auto; display: block; border-radius: 3px;
+      box-shadow: 0 5px 16px rgba(0, 0, 0, 0.22); transition: transform 0.25s ease;
+    }
     .book-card:hover .cover-stage img { transform: scale(1.03); }
     .cover-placeholder {
       padding: 18px; text-align: center; font-family: var(--font-serif); font-size: 1.25rem;
@@ -350,10 +354,13 @@
     .shelf-book:hover { transform: translateY(-10px); }
     .shelf-cover {
       height: 172px; border-radius: 4px 6px 2px 2px; overflow: hidden; position: relative;
-      border: 1px solid rgba(255, 255, 255, 0.18); box-shadow: -5px 4px 14px rgba(0, 0, 0, 0.48);
+      padding: 4px; border: 1px solid rgba(255, 255, 255, 0.18); box-shadow: -5px 4px 14px rgba(0, 0, 0, 0.48);
       background: var(--panel-elev); display: flex; align-items: center; justify-content: center;
     }
-    .shelf-cover img { width: 100%; height: 100%; object-fit: cover; }
+    .shelf-cover img {
+      width: auto; height: auto; max-width: 100%; max-height: 100%;
+      object-fit: contain; border-radius: 2px; display: block;
+    }
     .shelf-spine-bar {
       position: absolute; left: 0; top: 0; bottom: 0; width: 7px;
       background: linear-gradient(90deg, rgba(0,0,0,0.45), rgba(255,255,255,0.12), rgba(0,0,0,0.2));
@@ -437,7 +444,10 @@
     }
     @media (max-width: 780px) { .dossier-card { grid-template-columns: 1fr; } .pairings-grid { grid-template-columns: 1fr; } .pair-body { grid-template-columns: 1fr; } }
     .dossier-media { display: flex; flex-direction: column; gap: 8px; }
-    .dossier-hero { width: 100%; aspect-ratio: 3/4; object-fit: cover; border-radius: 8px; border: 1px solid var(--border); cursor: zoom-in; background: var(--input-bg); }
+    .dossier-hero {
+      width: 100%; aspect-ratio: 3/4; object-fit: contain; padding: 8px;
+      border-radius: 8px; border: 1px solid var(--border); cursor: zoom-in; background: var(--panel-soft);
+    }
     .dossier-thumbs { display: flex; gap: 6px; overflow-x: auto; }
     .dossier-thumbs img { width: 52px; height: 66px; object-fit: cover; border-radius: 5px; border: 1px solid var(--border); cursor: pointer; }
     .dossier-title { font-family: var(--font-serif); font-size: 1.65rem; font-weight: 700; line-height: 1.15; color: var(--text); }
@@ -481,7 +491,62 @@
     }
     .dropzone:hover, .dropzone.dragover { background: var(--emerald-dim); border-color: var(--emerald); }
     .upload-previews { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
-    .upload-previews img { width: 72px; height: 92px; object-fit: cover; border-radius: 6px; border: 1px solid var(--border); }
+    .upload-previews img { width: 72px; height: 92px; object-fit: contain; background: var(--panel-soft); padding: 3px; border-radius: 6px; border: 1px solid var(--border); }
+
+    /* Guided In-App Camera Viewfinder */
+    .camera-stage {
+      display: none; flex-direction: column; gap: 10px; margin-bottom: 12px;
+      border: 1px solid var(--border-strong); border-radius: 10px; background: #08110e;
+      padding: 10px; position: relative;
+    }
+    .camera-stage.open { display: flex; }
+    .camera-viewfinder {
+      position: relative; width: 100%; aspect-ratio: 4 / 3; max-height: 360px;
+      border-radius: 8px; overflow: hidden; background: #000;
+      display: flex; align-items: center; justify-content: center;
+    }
+    .camera-viewfinder video { width: 100%; height: 100%; object-fit: cover; display: block; }
+    .camera-overlay {
+      position: absolute; inset: 0; pointer-events: none;
+      display: flex; align-items: center; justify-content: center;
+    }
+    .camera-guide-box {
+      position: relative; width: 64%; height: 84%;
+      box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.44);
+      border: 1px dashed rgba(52, 211, 153, 0.65); border-radius: 4px;
+    }
+    .camera-guide-box::before, .camera-guide-box::after {
+      content: ''; position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
+      background: rgba(52, 211, 153, 0.45);
+    }
+    .camera-guide-box::before { width: 18px; height: 1px; }
+    .camera-guide-box::after { width: 1px; height: 18px; }
+    .camera-corner {
+      position: absolute; width: 20px; height: 20px; border-color: #34d399; border-style: solid;
+    }
+    .camera-corner.tl { top: -2px; left: -2px; border-width: 3px 0 0 3px; }
+    .camera-corner.tr { top: -2px; right: -2px; border-width: 3px 3px 0 0; }
+    .camera-corner.br { bottom: -2px; right: -2px; border-width: 0 3px 3px 0; }
+    .camera-corner.bl { bottom: -2px; left: -2px; border-width: 0 0 3px 3px; }
+    .camera-caption {
+      position: absolute; bottom: 8px; left: 50%; transform: translateX(-50%);
+      background: rgba(4, 15, 11, 0.78); color: #e2f5ec; padding: 4px 10px;
+      border-radius: 99px; font-family: var(--font-mono); font-size: 0.64rem;
+      white-space: nowrap; max-width: 94%; overflow: hidden; text-overflow: ellipsis;
+      pointer-events: none;
+    }
+    .camera-flash {
+      position: absolute; inset: 0; background: #fff; opacity: 0; pointer-events: none;
+      transition: opacity 0.22s ease;
+    }
+    .camera-flash.active { opacity: 0.72; transition: none; }
+    .camera-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: space-between; align-items: center; }
+    .align-toggle-row {
+      display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px;
+      margin-top: 10px; padding: 9px 12px; border: 1px solid var(--border); border-radius: 8px;
+      background: var(--panel-soft); font-size: 0.78rem; color: var(--text);
+    }
+    .align-toggle-row label { display: flex; align-items: center; gap: 8px; cursor: pointer; font-weight: 600; }
 
     .snap-item {
       border: 1px solid var(--border); border-radius: 9px; background: var(--panel-soft);
@@ -682,6 +747,7 @@
       <div class="modal-hdr">
         <h2 id="bookModalHeading">VOLUME RECORD</h2>
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button class="btn btn-sm" id="btnRealignBook" title="Trim background noise &amp; align all photos square and centered">&#8862; TRIM &amp; ALIGN</button>
           <button class="btn btn-sm" id="btnRescanBook">&#8635; RE-SCAN AI</button>
           <button class="btn btn-rose btn-sm" id="btnDeleteBook">DELETE</button>
           <button class="btn btn-sm" onclick="closeModal('bookModal')">CLOSE &#10005;</button>
@@ -703,6 +769,33 @@
         <button class="lens-btn" id="tabLookupIsbn" onclick="switchAddTab('isbn')">&#128218; ISBN / Title Quick-Add</button>
       </div>
       <div id="addPhotoPane">
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;align-items:center;justify-content:space-between;">
+          <button type="button" class="btn btn-gold btn-sm" id="btnOpenCamera">&#128247; TAKE PHOTO (ALIGNED CAMERA)</button>
+          <span class="mono" style="font-size:0.66rem;color:var(--muted);">Background noise trimmed &amp; book squared automatically</span>
+          <input type="file" id="cameraCaptureInput" accept="image/*" capture="environment" style="display:none;">
+        </div>
+        <div id="cameraStage" class="camera-stage" aria-label="Guided Book Camera">
+          <div class="camera-viewfinder">
+            <video id="cameraVideo" autoplay playsinline muted></video>
+            <div class="camera-overlay">
+              <div class="camera-guide-box">
+                <span class="camera-corner tl"></span>
+                <span class="camera-corner tr"></span>
+                <span class="camera-corner br"></span>
+                <span class="camera-corner bl"></span>
+              </div>
+            </div>
+            <div class="camera-caption">Align book upright inside guides &mdash; background trims &amp; squares automatically</div>
+            <div class="camera-flash" id="cameraFlash"></div>
+          </div>
+          <div class="camera-actions">
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              <button type="button" class="btn btn-sm" id="btnFlipCamera">&#8644; FLIP</button>
+              <button type="button" class="btn btn-sm" id="btnCloseCamera">DONE</button>
+            </div>
+            <button type="button" class="btn btn-primary" id="btnSnapCamera">&#9673; SNAP BOOK PHOTO</button>
+          </div>
+        </div>
         <div class="dropzone" id="photoDropzone">
           <div style="font-size:1.4rem;margin-bottom:6px;">&#128247;</div>
           <div style="font-weight:600;margin-bottom:4px;">Drop book cover / ISBN photos here or click to select</div>
@@ -710,6 +803,10 @@
           <input type="file" id="photoFileInput" accept="image/*" multiple style="display:none;">
         </div>
         <div id="uploadPreviews" class="upload-previews"></div>
+        <div class="align-toggle-row">
+          <label><input type="checkbox" id="uploadAutoAlign" checked> Auto-trim background noise &amp; align book square and centered</label>
+          <span class="mono" style="font-size:0.64rem;color:var(--emerald);">ORIGINALS PRESERVED</span>
+        </div>
         <div class="form-grid" style="margin-top:12px;">
           <div>
             <label class="field-lbl">Multi-Photo Grouping Mode</label>
@@ -913,6 +1010,7 @@
       uploadQueue: [],
       fbOpen: false,
     };
+    window.STATE = STATE;
 
     const CHART_COLORS = ['#34d399', '#fbbf24', '#22d3ee', '#a78bfa', '#fb7185', '#60a5fa', '#f97316', '#4ade80'];
 
@@ -929,7 +1027,11 @@
     }
 
     function openModal(id) { document.getElementById(id).classList.add('open'); renderFeedbackWidget(); }
-    function closeModal(id) { document.getElementById(id).classList.remove('open'); renderFeedbackWidget(); }
+    function closeModal(id) {
+      if (id === 'addModal' && typeof stopBookCamera === 'function') stopBookCamera();
+      document.getElementById(id).classList.remove('open');
+      renderFeedbackWidget();
+    }
 
     function applyTheme() {
       document.documentElement.setAttribute('data-theme', STATE.theme);
@@ -1493,16 +1595,18 @@
       document.getElementById('bookModalBody').innerHTML = `
         <div class="detail-grid">
           <div>
-            ${primaryUrl ? `<img id="detailMainImg" src="${esc(primaryUrl)}" style="width:100%;aspect-ratio:3/4;object-fit:cover;border-radius:9px;border:1px solid var(--border);cursor:zoom-in;" onclick="openLightbox(this.src)">`
+            ${primaryUrl ? `<img id="detailMainImg" src="${esc(primaryUrl)}" style="width:100%;max-height:440px;aspect-ratio:3/4;object-fit:contain;padding:8px;background:var(--panel-soft);border-radius:9px;border:1px solid var(--border);cursor:zoom-in;" onclick="openLightbox(this.src)">`
               : `<div style="width:100%;aspect-ratio:3/4;border-radius:9px;border:1px solid var(--border);display:flex;align-items:center;justify-content:center;color:var(--muted);">No Photo</div>`}
             <div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:10px;">
               ${(b.photos || []).map(p => `
-                <div style="position:relative;display:flex;flex-direction:column;gap:3px;width:62px;">
-                  <img src="${esc(p.thumb_url)}" style="width:62px;height:78px;object-fit:cover;border-radius:5px;border:2px solid ${p.id === b.primary_photo_id ? 'var(--emerald)' : 'var(--border)'};cursor:pointer;"
+                <div style="position:relative;display:flex;flex-direction:column;gap:3px;width:66px;">
+                  <img src="${esc(p.thumb_url)}" style="width:66px;height:82px;object-fit:contain;background:var(--panel-soft);padding:2px;border-radius:5px;border:2px solid ${p.id === b.primary_photo_id ? 'var(--emerald)' : 'var(--border)'};cursor:pointer;"
                     onclick="document.getElementById('detailMainImg').src='${esc(p.url)}'">
                   <span class="mono" style="font-size:0.56rem;text-align:center;color:var(--muted);">${esc(p.photo_role)}</span>
-                  <div style="display:flex;gap:2px;justify-content:center;">
+                  <div style="display:flex;gap:2px;justify-content:center;flex-wrap:wrap;">
                     ${p.id !== b.primary_photo_id ? `<button class="btn btn-sm" style="padding:2px 4px;font-size:0.58rem;" title="Set as primary cover" onclick="setPrimaryCover('${b.id}','${p.id}')">&#9733;</button>` : ''}
+                    <button class="btn btn-sm" style="padding:2px 4px;font-size:0.58rem;" title="Trim background &amp; square-align photo" onclick="realignPhoto('${p.id}','align')">&#8862;</button>
+                    ${(p.has_original && p.align_status === 'aligned') ? `<button class="btn btn-sm" style="padding:2px 4px;font-size:0.58rem;" title="Revert to uncropped original" onclick="realignPhoto('${p.id}','revert')">&#8634;</button>` : ''}
                     ${(b.photos || []).length > 1 ? `<button class="btn btn-sm btn-gold" style="padding:2px 4px;font-size:0.58rem;" title="Split this photo into its own book" onclick="splitPhoto('${b.id}','${p.id}')">&#9986;</button>` : ''}
                   </div>
                 </div>
@@ -1713,11 +1817,23 @@
       if (!f) return;
       const dataUrl = await fileToJpegDataUrl(f);
       try {
-        const res = await api(`/api/books/${bookId}/photos`, { method: 'POST', body: JSON.stringify({ data_url: dataUrl, photo_role: 'detail' }) });
+        showToast('Trimming background & aligning photo...', 'ok');
+        const res = await api(`/api/books/${bookId}/photos`, { method: 'POST', body: JSON.stringify({ data_url: dataUrl, photo_role: 'detail', auto_align: true }) });
         STATE.data = res.bootstrap;
         renderAll();
         openBookDetail(bookId);
-        showToast('Photo attached to volume', 'ok');
+        showToast('Photo trimmed, aligned & attached to volume', 'ok');
+      } catch (e) { showToast(e.message, 'err'); }
+    }
+
+    async function realignPhoto(photoId, mode = 'align') {
+      try {
+        showToast(mode === 'revert' ? 'Restoring original uncropped photo...' : 'Trimming background & aligning square...', 'ok');
+        const res = await api(`/api/photos/${photoId}/realign`, { method: 'POST', body: JSON.stringify({ mode }) });
+        STATE.data = res.bootstrap;
+        renderAll();
+        if (STATE.activeBookId) openBookDetail(STATE.activeBookId);
+        showToast(mode === 'revert' ? 'Original photo restored' : 'Photo trimmed, squared & centered', 'ok');
       } catch (e) { showToast(e.message, 'err'); }
     }
 
@@ -1874,6 +1990,65 @@
         };
         reader.readAsDataURL(file);
       });
+    }
+
+    let CAMERA_STREAM = null;
+    let CAMERA_FACING = 'environment';
+
+    function stopBookCamera() {
+      if (CAMERA_STREAM) {
+        try { CAMERA_STREAM.getTracks().forEach(t => t.stop()); } catch (_) {}
+        CAMERA_STREAM = null;
+      }
+      const vid = document.getElementById('cameraVideo');
+      if (vid) vid.srcObject = null;
+      const stage = document.getElementById('cameraStage');
+      if (stage) stage.classList.remove('open');
+    }
+
+    async function startBookCamera() {
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        document.getElementById('cameraCaptureInput')?.click();
+        return;
+      }
+      stopBookCamera();
+      try {
+        CAMERA_STREAM = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: { ideal: CAMERA_FACING }, width: { ideal: 1920 }, height: { ideal: 1440 } },
+          audio: false,
+        });
+        const vid = document.getElementById('cameraVideo');
+        vid.srcObject = CAMERA_STREAM;
+        await vid.play();
+        document.getElementById('cameraStage').classList.add('open');
+      } catch (_) {
+        // Fallback gracefully to native mobile camera picker if permission unavailable
+        document.getElementById('cameraCaptureInput')?.click();
+      }
+    }
+
+    function snapBookCameraPhoto() {
+      const vid = document.getElementById('cameraVideo');
+      if (!vid || !vid.videoWidth || !vid.videoHeight) return;
+      const maxDim = 1600;
+      let w = vid.videoWidth, h = vid.videoHeight;
+      if (w > maxDim || h > maxDim) {
+        const s = maxDim / Math.max(w, h);
+        w = Math.round(w * s);
+        h = Math.round(h * s);
+      }
+      const c = document.createElement('canvas');
+      c.width = w; c.height = h;
+      c.getContext('2d').drawImage(vid, 0, 0, w, h);
+      const dataUrl = c.toDataURL('image/jpeg', 0.90);
+      STATE.uploadQueue.push({ filename: `camera_${STATE.uploadQueue.length + 1}.jpg`, data_url: dataUrl });
+      renderUploadPreviews();
+      const flash = document.getElementById('cameraFlash');
+      if (flash) {
+        flash.classList.add('active');
+        setTimeout(() => flash.classList.remove('active'), 110);
+      }
+      showToast(`Captured shot #${STATE.uploadQueue.length} (will auto-trim & square-align)`, 'ok');
     }
 
     async function handleSelectedFiles(files) {
@@ -2200,17 +2375,27 @@
 
     const dz = document.getElementById('photoDropzone');
     const fi = document.getElementById('photoFileInput');
+    const camIn = document.getElementById('cameraCaptureInput');
     dz.addEventListener('click', () => fi.click());
     fi.addEventListener('change', e => handleSelectedFiles(e.target.files));
+    camIn?.addEventListener('change', e => handleSelectedFiles(e.target.files));
+    document.getElementById('btnOpenCamera')?.addEventListener('click', startBookCamera);
+    document.getElementById('btnSnapCamera')?.addEventListener('click', snapBookCameraPhoto);
+    document.getElementById('btnCloseCamera')?.addEventListener('click', stopBookCamera);
+    document.getElementById('btnFlipCamera')?.addEventListener('click', () => {
+      CAMERA_FACING = CAMERA_FACING === 'environment' ? 'user' : 'environment';
+      startBookCamera();
+    });
     dz.addEventListener('dragover', e => { e.preventDefault(); dz.classList.add('dragover'); });
     dz.addEventListener('dragleave', () => dz.classList.remove('dragover'));
     dz.addEventListener('drop', e => { e.preventDefault(); dz.classList.remove('dragover'); handleSelectedFiles(e.dataTransfer.files); });
 
     document.getElementById('btnSubmitPhotos').addEventListener('click', async () => {
       if (!STATE.uploadQueue.length) return;
+      stopBookCamera();
       const btn = document.getElementById('btnSubmitPhotos');
       btn.disabled = true;
-      btn.textContent = 'SCANNING COVER & ISBN...';
+      btn.textContent = 'TRIMMING, ALIGNING & SCANNING...';
       try {
         const res = await api('/api/books/upload', {
           method: 'POST',
@@ -2218,13 +2403,14 @@
             images: STATE.uploadQueue,
             group_mode: document.getElementById('uploadGroupMode').value,
             custom_group: document.getElementById('uploadCustomGroup').value.trim(),
+            auto_align: document.getElementById('uploadAutoAlign')?.checked !== false,
           }),
         });
         STATE.data = res.bootstrap;
         STATE.uploadQueue = [];
         closeModal('addModal');
         renderAll();
-        showToast(`Cataloged ${res.created.length} volume(s) & saved snapshot!`, 'ok');
+        showToast(`Trimmed, aligned & cataloged ${res.created.length} volume(s)!`, 'ok');
       } catch (e) {
         showToast(e.message, 'err');
       } finally {
@@ -2285,6 +2471,21 @@
       } catch (e) { showToast(e.message, 'err'); }
     });
 
+    document.getElementById('btnRealignBook').addEventListener('click', async () => {
+      if (!STATE.activeBookId) return;
+      const btn = document.getElementById('btnRealignBook');
+      btn.disabled = true;
+      btn.textContent = 'ALIGNING...';
+      try {
+        const res = await api(`/api/books/${STATE.activeBookId}/realign`, { method: 'POST', body: JSON.stringify({ mode: 'align' }) });
+        STATE.data = res.bootstrap;
+        renderAll();
+        openBookDetail(STATE.activeBookId);
+        showToast(`Trimmed & square-aligned ${(res.results || []).length} photo(s)`, 'ok');
+      } catch (e) { showToast(e.message, 'err'); }
+      finally { btn.disabled = false; btn.innerHTML = '&#8862; TRIM &amp; ALIGN'; }
+    });
+
     document.getElementById('btnRescanBook').addEventListener('click', async () => {
       if (!STATE.activeBookId) return;
       const btn = document.getElementById('btnRescanBook');
@@ -2321,7 +2522,9 @@
     document.getElementById('btnClearFilters').addEventListener('click', clearFilters);
 
     document.querySelectorAll('.modal-backdrop').forEach(el => {
-      el.addEventListener('click', e => { if (e.target === el) el.classList.remove('open'); });
+      el.addEventListener('click', e => {
+        if (e.target === el) closeModal(el.id);
+      });
     });
 
     applyTheme();

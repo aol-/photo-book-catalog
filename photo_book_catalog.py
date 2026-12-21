@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Photo Book Catalog — Photo-Centric Book Inventory & Google Photos Sync
-======================================================================
+==============================================================================
 Zero-pip-dependency Python 3 web service & Google Photos album sync engine.
 Runs locally on 127.0.0.1:8904 (or behind any reverse proxy) with optional
 built-in static frontend serving (`--static-dir`).
@@ -98,7 +98,7 @@ STATIC_DIR: Path | None = None
 
 GEMINI_MODELS = [
     "models/gemini-3-flash-preview",
-    "models/gemini-3.1-flash-lite",
+    "models/gemini-2.5-flash",
     "models/gemini-flash-latest",
 ]
 
@@ -292,6 +292,7 @@ def init_db() -> None:
                     sort_order INTEGER NOT NULL DEFAULT 0,
                     captured_ts_ms INTEGER NOT NULL DEFAULT 0,
                     sha256 TEXT NOT NULL DEFAULT '',
+                    align_status TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_book_photos_book ON book_photos(book_id, sort_order);
@@ -388,6 +389,15 @@ def init_db() -> None:
             ):
                 if col_name not in existing_fb_cols:
                     conn.execute(f"ALTER TABLE reviewer_feedback ADD COLUMN {col_name} {col_def}")
+
+            existing_bp_cols = {
+                str(r["name"]) for r in conn.execute("PRAGMA table_info(book_photos)").fetchall()
+            }
+            if "align_status" not in existing_bp_cols:
+                try:
+                    conn.execute("ALTER TABLE book_photos ADD COLUMN align_status TEXT NOT NULL DEFAULT ''")
+                except sqlite3.OperationalError:
+                    pass
 
             # Seed initial Site Change Log milestones if empty
             if conn.execute("SELECT COUNT(*) AS c FROM site_changelog").fetchone()["c"] == 0:
@@ -680,7 +690,7 @@ def http_json(
 ) -> tuple[int, dict[str, str], Any]:
     data = None
     req_headers = dict(headers or {})
-    req_headers.setdefault("User-Agent", "PhotoBookCatalog/1.2 (+https://github.com/aol-/photo-book-catalog)")
+    req_headers.setdefault("User-Agent", "PhotoBookCatalog/1.3 (+https://github.com/aol-/photo-book-catalog)")
     if isinstance(body, dict):
         data = json.dumps(body).encode("utf-8")
         req_headers.setdefault("Content-Type", "application/json")
@@ -741,6 +751,16 @@ def _find_magick_bin() -> str | None:
     return None
 
 
+def _find_ffmpeg_bin() -> str | None:
+    return shutil.which("ffmpeg")
+
+
+def _quality_to_ffmpeg_q(quality: int) -> str:
+    # Map JPEG quality 50..98 to mjpeg -q:v 2..8
+    q = max(2, min(8, int(round(2 + (95 - max(50, min(95, quality))) * 6 / 45))))
+    return str(q)
+
+
 def normalize_to_jpeg(raw_bytes: bytes, max_dim: int = 1600, quality: int = 88) -> bytes:
     """Normalizes any image format to baseline sRGB JPEG (auto-oriented, EXIF-stripped)."""
     magick_bin = _find_magick_bin()
@@ -774,9 +794,559 @@ def normalize_to_jpeg(raw_bytes: bytes, max_dim: int = 1600, quality: int = 88) 
         except Exception as exc:
             add_log(f"ImageMagick normalization fallback triggered: {exc}", "warn")
 
+    ffmpeg_bin = _find_ffmpeg_bin()
+    if ffmpeg_bin:
+        vf = f"scale='min({max_dim},iw)':'min({max_dim},ih)':force_original_aspect_ratio=decrease"
+        cmd = [
+            ffmpeg_bin,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            "pipe:0",
+            "-vf",
+            vf,
+            "-frames:v",
+            "1",
+            "-pix_fmt",
+            "yuvj420p",
+            "-q:v",
+            _quality_to_ffmpeg_q(quality),
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "mjpeg",
+            "pipe:1",
+        ]
+        try:
+            proc = subprocess.run(
+                cmd,
+                input=raw_bytes,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=30,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.startswith(b"\xff\xd8"):
+                return proc.stdout
+        except Exception as exc:
+            add_log(f"FFmpeg normalization fallback triggered: {exc}", "warn")
+
     if raw_bytes.startswith(b"\xff\xd8"):
         return raw_bytes
-    raise ValueError("Unsupported image format and ImageMagick is unavailable for transcoding")
+    raise ValueError("Unsupported image format and neither ImageMagick nor FFmpeg is available for transcoding")
+
+
+def warp_book_quad_to_jpeg(
+    oriented_jpeg: bytes,
+    quad: list[tuple[float, float]],
+    out_w: int,
+    out_h: int,
+    quality: int = 90,
+) -> bytes:
+    """Perspective-warps clockwise upright quad [tl, tr, br, bl] onto an exact square/centered baseline JPEG."""
+    if len(quad) != 4:
+        raise ValueError("quad must contain 4 (x, y) corners")
+    tl, tr, br, bl = quad
+    ow = max(64, min(1600, int(round(out_w / 2.0) * 2)))
+    oh = max(64, min(1600, int(round(out_h / 2.0) * 2)))
+
+    magick_bin = _find_magick_bin()
+    if magick_bin:
+        pts = (
+            f"{tl[0]:.2f},{tl[1]:.2f} 0,0  "
+            f"{tr[0]:.2f},{tr[1]:.2f} {ow},0  "
+            f"{br[0]:.2f},{br[1]:.2f} {ow},{oh}  "
+            f"{bl[0]:.2f},{bl[1]:.2f} 0,{oh}"
+        )
+        cmd = [
+            magick_bin,
+            "-",
+            "-auto-orient",
+            "-virtual-pixel",
+            "edge",
+            "-define",
+            f"distort:viewport={ow}x{oh}+0+0",
+            "-distort",
+            "Perspective",
+            pts,
+            "+repage",
+            "-colorspace",
+            "sRGB",
+            "-strip",
+            "-interlace",
+            "none",
+            "-quality",
+            str(quality),
+            "jpeg:-",
+        ]
+        try:
+            proc = subprocess.run(
+                cmd,
+                input=oriented_jpeg,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=35,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.startswith(b"\xff\xd8"):
+                rw, rh, comps, is_base = parse_jpeg_info(proc.stdout)
+                if rw == ow and rh == oh and comps == 3 and is_base:
+                    return proc.stdout
+        except Exception as exc:
+            add_log(f"ImageMagick perspective warp fallback triggered: {exc}", "warn")
+
+    ffmpeg_bin = _find_ffmpeg_bin()
+    if ffmpeg_bin:
+        # FFmpeg perspective corner order: (x0,y0)=TL, (x1,y1)=TR, (x2,y2)=BL, (x3,y3)=BR
+        vf = (
+            f"perspective=x0={tl[0]:.2f}:y0={tl[1]:.2f}:"
+            f"x1={tr[0]:.2f}:y1={tr[1]:.2f}:"
+            f"x2={bl[0]:.2f}:y2={bl[1]:.2f}:"
+            f"x3={br[0]:.2f}:y3={br[1]:.2f}:sense=source,"
+            f"scale={ow}:{oh}:flags=lanczos"
+        )
+        cmd = [
+            ffmpeg_bin,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "image2pipe",
+            "-i",
+            "pipe:0",
+            "-vf",
+            vf,
+            "-frames:v",
+            "1",
+            "-pix_fmt",
+            "yuvj420p",
+            "-q:v",
+            _quality_to_ffmpeg_q(quality),
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "mjpeg",
+            "pipe:1",
+        ]
+        try:
+            proc = subprocess.run(
+                cmd,
+                input=oriented_jpeg,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=35,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.startswith(b"\xff\xd8"):
+                rw, rh, comps, is_base = parse_jpeg_info(proc.stdout)
+                if rw == ow and rh == oh and comps == 3 and is_base:
+                    return proc.stdout
+        except Exception as exc:
+            add_log(f"FFmpeg perspective warp failed: {exc}", "warn")
+
+    raise RuntimeError("Perspective warp unavailable or failed")
+
+
+def validate_and_compute_rectified_quad(
+    quad: list[tuple[float, float]],
+    w0: int,
+    h0: int,
+    inset_ratio: float = 0.0035,
+) -> tuple[list[tuple[float, float]], int, int] | None:
+    """Validates clockwise convexity, area, and proportions of [tl, tr, br, bl], returning refined quad + (out_w, out_h)."""
+    if len(quad) != 4 or w0 < 32 or h0 < 32:
+        return None
+    clamped = [
+        (max(0.0, min(float(w0), float(x))), max(0.0, min(float(h0), float(y))))
+        for (x, y) in quad
+    ]
+    # Shoelace signed area in screen coordinates (x right, y down): clockwise => positive
+    area2 = 0.0
+    for i in range(4):
+        x1, y1 = clamped[i]
+        x2, y2 = clamped[(i + 1) % 4]
+        area2 += x1 * y2 - x2 * y1
+    signed_area = 0.5 * area2
+    frame_area = float(w0 * h0)
+    if signed_area < 0.08 * frame_area:
+        return None
+
+    # Strict convexity: every consecutive cross product must be positive
+    for i in range(4):
+        p0 = clamped[i]
+        p1 = clamped[(i + 1) % 4]
+        p2 = clamped[(i + 2) % 4]
+        cross = (p1[0] - p0[0]) * (p2[1] - p1[1]) - (p1[1] - p0[1]) * (p2[0] - p1[0])
+        if cross <= 0.0:
+            return None
+
+    tl, tr, br, bl = clamped
+    top_w = math.hypot(tr[0] - tl[0], tr[1] - tl[1])
+    bot_w = math.hypot(br[0] - bl[0], br[1] - bl[1])
+    left_h = math.hypot(bl[0] - tl[0], bl[1] - tl[1])
+    right_h = math.hypot(br[0] - tr[0], br[1] - tr[1])
+    if max(top_w, bot_w) < 32.0 or max(left_h, right_h) < 32.0:
+        return None
+    if min(top_w, bot_w) / max(top_w, bot_w) < 0.45:
+        return None
+    if min(left_h, right_h) / max(left_h, right_h) < 0.45:
+        return None
+
+    est_w = 0.5 * (top_w + bot_w)
+    est_h = 0.5 * (left_h + right_h)
+    aspect = est_w / max(1.0, est_h)
+    if not (0.15 <= aspect <= 2.4):
+        return None
+
+    # Gently pull interior edges inward toward centroid to shave rounded-corner background slivers
+    cx = sum(p[0] for p in clamped) / 4.0
+    cy = sum(p[1] for p in clamped) / 4.0
+    bx = 0.015 * w0
+    by = 0.015 * h0
+    refined: list[tuple[float, float]] = []
+    for x, y in clamped:
+        nx = x + (cx - x) * inset_ratio if (bx < x < w0 - bx) else x
+        ny = y + (cy - y) * inset_ratio if (by < y < h0 - by) else y
+        refined.append((max(0.0, min(float(w0), nx)), max(0.0, min(float(h0), ny))))
+
+    scale = min(1600.0 / max(est_w, est_h), 1.25)
+    out_w = max(64, min(1600, int(round(est_w * scale / 2.0) * 2)))
+    out_h = max(64, min(1600, int(round(est_h * scale / 2.0) * 2)))
+    return refined, out_w, out_h
+
+
+def _quad_needs_warp(quad: list[tuple[float, float]], w0: int, h0: int, top_edge: str) -> bool:
+    if top_edge != "top":
+        return True
+    area2 = 0.0
+    for i in range(4):
+        x1, y1 = quad[i]
+        x2, y2 = quad[(i + 1) % 4]
+        area2 += x1 * y2 - x2 * y1
+    area_frac = (0.5 * area2) / max(1.0, float(w0 * h0))
+    if area_frac < 0.965:
+        return True
+    tl, tr, br, bl = quad
+    top_tilt = abs(math.degrees(math.atan2(tr[1] - tl[1], max(1.0, tr[0] - tl[0]))))
+    left_tilt = abs(math.degrees(math.atan2(bl[0] - tl[0], max(1.0, bl[1] - tl[1]))))
+    return max(top_tilt, left_tilt) > 0.8
+
+
+def detect_book_quad_gemini(
+    oriented_jpeg: bytes,
+    w0: int,
+    h0: int,
+) -> tuple[list[tuple[float, float]], int, int, dict[str, Any]] | None:
+    """Uses Gemini Vision with decoupled native corners + upright top-edge detection."""
+    if not os.environ.get("GEMINI_API_KEY", "").strip():
+        return None
+    probe = normalize_to_jpeg(oriented_jpeg, max_dim=1024, quality=82)
+    prompt = """You are a precision book-scanner geometry detector.
+Locate the single physical book in this image.
+
+STEP 1 — 4 PHYSICAL CORNERS IN CURRENT PHOTO COORDINATES (0..1000):
+Give the 4 outer physical corners of the book cover/board AS CURRENTLY POSITIONED IN THE PHOTO (do NOT mentally rotate coordinates):
+- "image_top_left": corner of the book closest to the upper-left of the photo (x in 0..1000 left-to-right, y in 0..1000 top-to-bottom)
+- "image_top_right": corner of the book closest to the upper-right of the photo
+- "image_bottom_right": corner of the book closest to the lower-right of the photo
+- "image_bottom_left": corner of the book closest to the lower-left of the photo
+IMPORTANT: Trace the true physical outer edges of the entire book cover/spine/back (including dark edges, barcodes, and borders near the edge of the book) while excluding all background desk, table, box, foam, cables, chair, hands, or papers. Never cut inside any cover text or ISBN barcode!
+
+STEP 2 — WHICH SIDE OF THE PHOTO IS THE TOP OF THE BOOK?
+Look at the printed title, text, author name, and barcode orientation on the book. If you hold the book upright in normal right-side-up reading orientation, which side of the CURRENT photo contains the TOP edge of the book?
+- "top": book is already right-side-up (top of letters points toward top of photo)
+- "right": book is sideways with the top of the book/letters pointing toward the RIGHT edge of the photo
+- "bottom": book is upside-down (top of letters points toward bottom of photo)
+- "left": book is sideways with the top of the book/letters pointing toward the LEFT edge of the photo
+
+Return ONLY valid JSON:
+{
+  "book_detected": true,
+  "confidence": 0.98,
+  "book_top_edge_in_photo": "top",
+  "image_top_left": {"x": 120, "y": 85},
+  "image_top_right": {"x": 880, "y": 80},
+  "image_bottom_right": {"x": 890, "y": 920},
+  "image_bottom_left": {"x": 110, "y": 925}
+}"""
+    parts = [
+        {"text": prompt},
+        {
+            "inline_data": {
+                "mime_type": "image/jpeg",
+                "data": base64.b64encode(probe).decode("ascii"),
+            }
+        },
+    ]
+    geom, model = _call_gemini_json(parts, temperature=0.0, timeout=25, thinking_budget=512)
+    if not geom.get("book_detected"):
+        return None
+    conf = float(geom.get("confidence") or 0.0)
+    if conf < 0.55:
+        return None
+
+    def _pt(key: str) -> tuple[float, float]:
+        obj = geom.get(key) or {}
+        return (float(obj["x"]) * w0 / 1000.0, float(obj["y"]) * h0 / 1000.0)
+
+    raw_q = [
+        _pt("image_top_left"),
+        _pt("image_top_right"),
+        _pt("image_bottom_right"),
+        _pt("image_bottom_left"),
+    ]
+    top_edge = str(geom.get("book_top_edge_in_photo") or "top").strip().lower()
+    if top_edge not in ("top", "right", "bottom", "left"):
+        top_edge = "top"
+    shift = {"top": 0, "right": 1, "bottom": 2, "left": 3}[top_edge]
+    upright_q = [raw_q[(i + shift) % 4] for i in range(4)]
+
+    validated = validate_and_compute_rectified_quad(upright_q, w0, h0, inset_ratio=0.0035)
+    if not validated:
+        return None
+    refined_q, out_w, out_h = validated
+    return refined_q, out_w, out_h, {
+        "method": "gemini_perspective",
+        "model": model,
+        "confidence": conf,
+        "top_edge": top_edge,
+    }
+
+
+def _decode_small_rgb24(oriented_jpeg: bytes, max_dim: int = 240) -> tuple[int, int, bytes] | None:
+    """Decodes JPEG into a compact <=max_dim raw RGB24 buffer via ImageMagick or FFmpeg."""
+    w0, h0, _, _ = parse_jpeg_info(oriented_jpeg)
+    if w0 < 16 or h0 < 16:
+        return None
+    scale = min(1.0, float(max_dim) / float(max(w0, h0)))
+    sw = max(16, int(round(w0 * scale)))
+    sh = max(16, int(round(h0 * scale)))
+
+    magick_bin = _find_magick_bin()
+    if magick_bin:
+        try:
+            proc = subprocess.run(
+                [
+                    magick_bin, "-", "-auto-orient", "-colorspace", "sRGB",
+                    "-resize", f"{sw}x{sh}!", "-depth", "8", "rgb:-",
+                ],
+                input=oriented_jpeg,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=15,
+                check=False,
+            )
+            if proc.returncode == 0 and len(proc.stdout) == sw * sh * 3:
+                return sw, sh, proc.stdout
+        except Exception:
+            pass
+
+    ffmpeg_bin = _find_ffmpeg_bin()
+    if ffmpeg_bin:
+        try:
+            proc = subprocess.run(
+                [
+                    ffmpeg_bin, "-hide_banner", "-loglevel", "error",
+                    "-f", "image2pipe", "-i", "pipe:0",
+                    "-vf", f"scale={sw}:{sh}",
+                    "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
+                ],
+                input=oriented_jpeg,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=15,
+                check=False,
+            )
+            if proc.returncode == 0 and len(proc.stdout) == sw * sh * 3:
+                return sw, sh, proc.stdout
+        except Exception:
+            pass
+    return None
+
+
+def detect_book_quad_local_cv(
+    oriented_jpeg: bytes,
+    w0: int,
+    h0: int,
+) -> tuple[list[tuple[float, float]], int, int, dict[str, Any]] | None:
+    """Pure-stdlib offline CV fallback: segments foreground book from border background and deskews via min-area rotated rect."""
+    decoded = _decode_small_rgb24(oriented_jpeg, max_dim=220)
+    if not decoded:
+        return None
+    sw, sh, rgb = decoded
+    total_px = sw * sh
+    if total_px < 400:
+        return None
+
+    # Sample 3px outer border ring into quantized RGB background clusters
+    buckets: Counter[tuple[int, int, int]] = Counter()
+    border_w = max(2, min(4, min(sw, sh) // 20))
+    for y in range(sh):
+        for x in range(sw):
+            if y < border_w or y >= sh - border_w or x < border_w or x >= sw - border_w:
+                off = (y * sw + x) * 3
+                buckets[(rgb[off] >> 4, rgb[off + 1] >> 4, rgb[off + 2] >> 4)] += 1
+    bg_protos = [((k[0] << 4) + 8, (k[1] << 4) + 8, (k[2] << 4) + 8) for k, _ in buckets.most_common(6)]
+    if not bg_protos:
+        return None
+
+    # Foreground mask by RGB Euclidean distance from nearest border background prototype
+    thresh_sq = 30 * 30
+    mask = bytearray(total_px)
+    for idx in range(total_px):
+        off = idx * 3
+        r, g, b = rgb[off], rgb[off + 1], rgb[off + 2]
+        min_d2 = 999999
+        for br, bg, bb in bg_protos:
+            d2 = (r - br) * (r - br) + (g - bg) * (g - bg) + (b - bb) * (b - bb)
+            if d2 < min_d2:
+                min_d2 = d2
+                if min_d2 < thresh_sq:
+                    break
+        if min_d2 >= thresh_sq:
+            mask[idx] = 1
+
+    # 3x3 neighbor majority cleanup to reject isolated background noise speckles
+    clean = bytearray(total_px)
+    fg_count = 0
+    for y in range(1, sh - 1):
+        row = y * sw
+        for x in range(1, sw - 1):
+            if not mask[row + x]:
+                continue
+            nbrs = (
+                mask[row - sw + x - 1] + mask[row - sw + x] + mask[row - sw + x + 1]
+                + mask[row + x - 1] + mask[row + x + 1]
+                + mask[row + sw + x - 1] + mask[row + sw + x] + mask[row + sw + x + 1]
+            )
+            if nbrs >= 4:
+                clean[row + x] = 1
+                fg_count += 1
+
+    fg_frac = fg_count / float(total_px)
+    if not (0.10 <= fg_frac <= 0.93):
+        return None
+
+    # Collect outer boundary points of the foreground mask
+    boundary: list[tuple[float, float]] = []
+    for y in range(1, sh - 1):
+        row = y * sw
+        for x in range(1, sw - 1):
+            if not clean[row + x]:
+                continue
+            if not (
+                clean[row - sw + x] and clean[row + sw + x]
+                and clean[row + x - 1] and clean[row + x + 1]
+            ):
+                boundary.append((float(x), float(y)))
+    if len(boundary) < 24:
+        return None
+
+    def _eval_angle(deg: float) -> tuple[float, float, float, float, float]:
+        rad = math.radians(deg)
+        ca, sa = math.cos(rad), math.sin(rad)
+        min_u = min_v = 1e9
+        max_u = max_v = -1e9
+        for x, y in boundary:
+            u = x * ca + y * sa
+            v = -x * sa + y * ca
+            if u < min_u:
+                min_u = u
+            if u > max_u:
+                max_u = u
+            if v < min_v:
+                min_v = v
+            if v > max_v:
+                max_v = v
+        return (max_u - min_u) * (max_v - min_v), min_u, max_u, min_v, max_v
+
+    best_deg = 0.0
+    best_res = _eval_angle(0.0)
+    for d in range(-25, 26):
+        res = _eval_angle(float(d))
+        if res[0] < best_res[0]:
+            best_res = res
+            best_deg = float(d)
+    # Fine refinement around best angle
+    for step in range(-4, 5):
+        cand = best_deg + step * 0.25
+        res = _eval_angle(cand)
+        if res[0] < best_res[0]:
+            best_res = res
+            best_deg = cand
+
+    _, min_u, max_u, min_v, max_v = best_res
+    rad = math.radians(best_deg)
+    ca, sa = math.cos(rad), math.sin(rad)
+    sx = float(w0) / float(sw)
+    sy = float(h0) / float(sh)
+
+    def _inv(u: float, v: float) -> tuple[float, float]:
+        x = u * ca - v * sa
+        y = u * sa + v * ca
+        return (x * sx, y * sy)
+
+    quad = [
+        _inv(min_u, min_v),
+        _inv(max_u, min_v),
+        _inv(max_u, max_v),
+        _inv(min_u, max_v),
+    ]
+    validated = validate_and_compute_rectified_quad(quad, w0, h0, inset_ratio=0.002)
+    if not validated:
+        return None
+    refined_q, out_w, out_h = validated
+    return refined_q, out_w, out_h, {
+        "method": "local_cv_perspective",
+        "angle_deg": round(best_deg, 2),
+        "top_edge": "top",
+    }
+
+
+def auto_trim_and_align_book_jpeg(oriented_jpeg: bytes) -> tuple[bytes, dict[str, Any]]:
+    """Trims surrounding background clutter and aligns the book upright, square, and centered."""
+    w0, h0, _, _ = parse_jpeg_info(oriented_jpeg)
+    if w0 < 64 or h0 < 64:
+        return normalize_to_jpeg(oriented_jpeg, max_dim=1600, quality=88), {
+            "aligned": False,
+            "method": "passthrough",
+        }
+
+    detected = None
+    if os.environ.get("GEMINI_API_KEY", "").strip():
+        try:
+            detected = detect_book_quad_gemini(oriented_jpeg, w0, h0)
+        except Exception as exc:
+            add_log(f"Gemini book boundary detection fallback triggered: {exc}", "warn")
+    if detected is None:
+        try:
+            detected = detect_book_quad_local_cv(oriented_jpeg, w0, h0)
+        except Exception as exc:
+            add_log(f"Local CV book boundary detection skipped: {exc}", "warn")
+
+    if detected is not None:
+        quad, out_w, out_h, meta = detected
+        top_edge = str(meta.get("top_edge") or "top")
+        if _quad_needs_warp(quad, w0, h0, top_edge):
+            try:
+                warped = warp_book_quad_to_jpeg(oriented_jpeg, quad, out_w, out_h, quality=90)
+                meta.update(
+                    {
+                        "aligned": True,
+                        "in_size": [w0, h0],
+                        "out_size": [out_w, out_h],
+                    }
+                )
+                return warped, meta
+            except Exception as exc:
+                add_log(f"Book perspective rectification fallback triggered: {exc}", "warn")
+
+    return normalize_to_jpeg(oriented_jpeg, max_dim=1600, quality=88), {
+        "aligned": False,
+        "method": "passthrough",
+        "in_size": [w0, h0],
+    }
 
 
 def decode_data_url(data_url: str) -> bytes:
@@ -786,15 +1356,31 @@ def decode_data_url(data_url: str) -> bytes:
     return base64.b64decode(s)
 
 
-def store_photo_bytes(raw_bytes: bytes, photo_id: str | None = None) -> dict[str, Any]:
-    """Saves both full-res (<=1600px) and thumbnail (<=480px) baseline sRGB JPEGs locally."""
+def store_photo_bytes(
+    raw_bytes: bytes,
+    photo_id: str | None = None,
+    auto_align: bool = True,
+) -> dict[str, Any]:
+    """Saves original backup plus trimmed, square-aligned full-res (<=1600px) & thumbnail (<=480px) baseline sRGB JPEGs."""
     pid = photo_id or make_id("ph")
-    full_jpeg = normalize_to_jpeg(raw_bytes, max_dim=1600, quality=88)
-    thumb_jpeg = normalize_to_jpeg(full_jpeg, max_dim=480, quality=84)
+    oriented_orig = normalize_to_jpeg(raw_bytes, max_dim=1800, quality=92)
+    pdir = photos_dir()
+    orig_path = pdir / f"{pid}_orig.jpg"
+    if not orig_path.exists():
+        orig_path.write_bytes(oriented_orig)
+
+    if auto_align:
+        full_jpeg, align_meta = auto_trim_and_align_book_jpeg(oriented_orig)
+        align_status = "aligned" if align_meta.get("aligned") else "original"
+    else:
+        full_jpeg = normalize_to_jpeg(oriented_orig, max_dim=1600, quality=88)
+        align_meta = {"aligned": False, "method": "disabled"}
+        align_status = "original"
+
+    thumb_jpeg = normalize_to_jpeg(full_jpeg, max_dim=480, quality=85)
     w, h, _, _ = parse_jpeg_info(full_jpeg)
     sha = hashlib.sha256(full_jpeg).hexdigest()
 
-    pdir = photos_dir()
     file_name = f"{pid}.jpg"
     thumb_name = f"{pid}_thumb.jpg"
     (pdir / file_name).write_bytes(full_jpeg)
@@ -806,8 +1392,71 @@ def store_photo_bytes(raw_bytes: bytes, photo_id: str | None = None) -> dict[str
         "width": w,
         "height": h,
         "sha256": sha,
+        "align_status": align_status,
+        "align_meta": align_meta,
+        "has_original": True,
         "full_bytes": full_jpeg,
         "thumb_bytes": thumb_jpeg,
+    }
+
+
+def realign_stored_photo(photo_id: str, mode: str = "align") -> dict[str, Any]:
+    """Re-trims & square-aligns (mode='align') or reverts to uncropped original (mode='revert') non-destructively."""
+    pdir = photos_dir()
+    with DB_LOCK:
+        conn = get_db()
+        try:
+            row = conn.execute("SELECT * FROM book_photos WHERE id = ?", (photo_id,)).fetchone()
+        finally:
+            conn.close()
+    if not row:
+        raise FileNotFoundError(f"Photo {photo_id} not found")
+
+    cur_path = pdir / row["file_name"]
+    thumb_path = pdir / row["thumb_name"]
+    orig_path = pdir / f"{photo_id}_orig.jpg"
+    if not orig_path.exists():
+        if not cur_path.exists():
+            raise FileNotFoundError(f"Photo file {row['file_name']} missing on disk")
+        orig_path.write_bytes(cur_path.read_bytes())
+
+    orig_bytes = orig_path.read_bytes()
+    clean_mode = (mode or "align").strip().lower()
+    if clean_mode == "revert":
+        full_jpeg = normalize_to_jpeg(orig_bytes, max_dim=1600, quality=88)
+        align_status = "original"
+        meta: dict[str, Any] = {"aligned": False, "method": "reverted"}
+    else:
+        full_jpeg, meta = auto_trim_and_align_book_jpeg(orig_bytes)
+        align_status = "aligned" if meta.get("aligned") else "original"
+
+    thumb_jpeg = normalize_to_jpeg(full_jpeg, max_dim=480, quality=85)
+    w, h, _, _ = parse_jpeg_info(full_jpeg)
+    sha = hashlib.sha256(full_jpeg).hexdigest()
+    cur_path.write_bytes(full_jpeg)
+    thumb_path.write_bytes(thumb_jpeg)
+
+    with DB_LOCK:
+        conn = get_db()
+        try:
+            conn.execute(
+                "UPDATE book_photos SET width = ?, height = ?, sha256 = ?, align_status = ? WHERE id = ?",
+                (w, h, sha, align_status, photo_id),
+            )
+            conn.execute("UPDATE books SET updated_at = ? WHERE id = ?", (now_iso(), row["book_id"]))
+            conn.commit()
+        finally:
+            conn.close()
+
+    return {
+        "photo_id": photo_id,
+        "book_id": row["book_id"],
+        "mode": clean_mode,
+        "align_status": align_status,
+        "width": w,
+        "height": h,
+        "sha256": sha,
+        "meta": meta,
     }
 
 
@@ -934,38 +1583,54 @@ def download_gphoto_bytes(lh3_url: str, max_dim: int = 1600) -> bytes:
 # Gemini Vision: Multi-Book Partitioning + Cover & ISBN Extraction
 # ---------------------------------------------------------------------------
 
-def _call_gemini_json(parts: list[dict[str, Any]], temperature: float = 0.15) -> tuple[dict[str, Any], str]:
+def _call_gemini_json(
+    parts: list[dict[str, Any]],
+    temperature: float = 0.15,
+    timeout: int = 45,
+    thinking_budget: int | None = None,
+) -> tuple[dict[str, Any], str]:
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not api_key:
         raise RuntimeError("GEMINI_API_KEY is not configured in .env")
 
-    payload = {
-        "contents": [{"role": "user", "parts": parts}],
-        "generationConfig": {
-            "temperature": temperature,
-            "responseMimeType": "application/json",
-        },
+    base_gen_cfg: dict[str, Any] = {
+        "temperature": temperature,
+        "responseMimeType": "application/json",
     }
 
     last_err: Exception | None = None
     for model in GEMINI_MODELS:
         ep = f"https://generativelanguage.googleapis.com/v1beta/{model}:generateContent?key={api_key}"
-        try:
-            _, _, resp = http_json(
-                "POST",
-                ep,
-                headers={"Content-Type": "application/json"},
-                body=payload,
-                timeout=75,
-            )
-            text = resp["candidates"][0]["content"]["parts"][0]["text"].strip()
-            text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.S).strip()
-            parsed = json.loads(text)
-            if isinstance(parsed, dict):
-                return parsed, model
-        except Exception as exc:
-            last_err = exc
-            continue
+        gen_cfg = dict(base_gen_cfg)
+        used_thinking = False
+        if thinking_budget is not None and ("gemini-3" in model or "gemini-2.5" in model):
+            gen_cfg["thinkingConfig"] = {"thinkingBudget": int(thinking_budget)}
+            used_thinking = True
+
+        for attempt in range(2 if used_thinking else 1):
+            payload = {
+                "contents": [{"role": "user", "parts": parts}],
+                "generationConfig": gen_cfg,
+            }
+            try:
+                _, _, resp = http_json(
+                    "POST",
+                    ep,
+                    headers={"Content-Type": "application/json"},
+                    body=payload,
+                    timeout=timeout,
+                )
+                text = resp["candidates"][0]["content"]["parts"][0]["text"].strip()
+                text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.S).strip()
+                parsed = json.loads(text)
+                if isinstance(parsed, dict):
+                    return parsed, model
+            except Exception as exc:
+                last_err = exc
+                if attempt == 0 and used_thinking and "HTTP 400" in str(exc):
+                    gen_cfg = dict(base_gen_cfg)
+                    continue
+                break
     raise RuntimeError(f"Gemini Vision call failed across all models: {last_err}")
 
 
@@ -1724,7 +2389,12 @@ def get_full_catalog(conn: sqlite3.Connection | None = None) -> dict[str, Any]:
         pair_rows = conn.execute("SELECT * FROM book_pairings ORDER BY is_manual DESC, affinity_score DESC").fetchall()
 
         photos_by_book: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        pdir = photos_dir()
         for pr in photo_rows:
+            vtag = str(pr["sha256"] or "")[:10]
+            q_full = f"?v={vtag}" if vtag else ""
+            q_thumb = f"?thumb=1&v={vtag}" if vtag else "?thumb=1"
+            align_st = pr["align_status"] if "align_status" in pr.keys() else ""
             photos_by_book[pr["book_id"]].append(
                 {
                     "id": pr["id"],
@@ -1732,14 +2402,16 @@ def get_full_catalog(conn: sqlite3.Connection | None = None) -> dict[str, Any]:
                     "gphoto_media_id": pr["gphoto_media_id"],
                     "file_name": pr["file_name"],
                     "thumb_name": pr["thumb_name"],
-                    "url": f"/api/photos/{pr['id']}",
-                    "thumb_url": f"/api/photos/{pr['id']}?thumb=1",
+                    "url": f"/api/photos/{pr['id']}{q_full}",
+                    "thumb_url": f"/api/photos/{pr['id']}{q_thumb}",
                     "width": pr["width"],
                     "height": pr["height"],
                     "photo_role": pr["photo_role"],
                     "sort_order": pr["sort_order"],
                     "captured_ts_ms": pr["captured_ts_ms"],
                     "sha256": pr["sha256"],
+                    "align_status": align_st,
+                    "has_original": (pdir / f"{pr['id']}_orig.jpg").exists(),
                     "created_at": pr["created_at"],
                 }
             )
@@ -2333,8 +3005,8 @@ def create_book_from_stored_photos(
                     """
                     INSERT INTO book_photos (
                         id, book_id, gphoto_media_id, source_url, file_name, thumb_name,
-                        width, height, photo_role, sort_order, captured_ts_ms, sha256, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        width, height, photo_role, sort_order, captured_ts_ms, sha256, align_status, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         ph["id"],
@@ -2349,6 +3021,7 @@ def create_book_from_stored_photos(
                         idx,
                         int(ph.get("captured_ts_ms", 0) or 0),
                         ph.get("sha256", ""),
+                        ph.get("align_status", ""),
                         ts,
                     ),
                 )
@@ -2416,7 +3089,7 @@ def create_book_by_isbn_or_query(isbn_or_query: str, custom_group: str = "") -> 
             with urllib.request.urlopen(req, timeout=12) as resp:
                 img_b = resp.read()
             if len(img_b) > 1500:
-                ph = store_photo_bytes(img_b)
+                ph = store_photo_bytes(img_b, auto_align=False)
                 ph["source_url"] = record["publisher_cover_url"]
                 ph["photo_role"] = "cover"
                 stored_photos.append(ph)
@@ -2484,8 +3157,8 @@ def create_book_by_isbn_or_query(isbn_or_query: str, custom_group: str = "") -> 
                     """
                     INSERT INTO book_photos (
                         id, book_id, gphoto_media_id, source_url, file_name, thumb_name,
-                        width, height, photo_role, sort_order, captured_ts_ms, sha256, created_at
-                    ) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, 'cover', ?, 0, ?, ?)
+                        width, height, photo_role, sort_order, captured_ts_ms, sha256, align_status, created_at
+                    ) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, 'cover', ?, 0, ?, ?, ?)
                     """,
                     (
                         ph["id"],
@@ -2497,6 +3170,7 @@ def create_book_by_isbn_or_query(isbn_or_query: str, custom_group: str = "") -> 
                         ph.get("height", 0),
                         idx,
                         ph.get("sha256", ""),
+                        ph.get("align_status", ""),
                         ts,
                     ),
                 )
@@ -4364,10 +5038,16 @@ class HLibHandler(BaseHTTPRequestHandler):
             m_photo = re.fullmatch(r"/api/photos/(ph_[0-9a-f]+)", path)
             if m_photo:
                 pid = m_photo.group(1)
+                is_orig = (qs.get("orig", ["0"])[0] or "").lower() in ("1", "true", "yes")
                 is_thumb = (qs.get("thumb", ["0"])[0] or "").lower() in ("1", "true", "yes")
-                fp = photos_dir() / (f"{pid}_thumb.jpg" if is_thumb else f"{pid}.jpg")
-                if not fp.exists() and is_thumb:
-                    fp = photos_dir() / f"{pid}.jpg"
+                if is_orig:
+                    fp = photos_dir() / f"{pid}_orig.jpg"
+                    if not fp.exists():
+                        fp = photos_dir() / f"{pid}.jpg"
+                else:
+                    fp = photos_dir() / (f"{pid}_thumb.jpg" if is_thumb else f"{pid}.jpg")
+                    if not fp.exists() and is_thumb:
+                        fp = photos_dir() / f"{pid}.jpg"
                 if not fp.exists():
                     self._send_json({"ok": False, "error": "Photo not found"}, 404)
                     return
@@ -4482,11 +5162,12 @@ class HLibHandler(BaseHTTPRequestHandler):
                 if group_mode not in ("auto", "single_book", "one_per_photo"):
                     group_mode = "auto"
                 custom_group = str(body.get("custom_group") or "").strip()
+                auto_align = bool(body.get("auto_align", True))
                 stored: list[dict[str, Any]] = []
                 base_ms = int(time.time() * 1000)
                 for idx, item in enumerate(images[:20]):
                     raw_b = decode_data_url(item.get("data_url", ""))
-                    ph = store_photo_bytes(raw_b)
+                    ph = store_photo_bytes(raw_b, auto_align=auto_align)
                     ph["captured_ts_ms"] = base_ms + idx * 1000
                     stored.append(ph)
                 groups = partition_photos_into_books(stored, mode=group_mode)
@@ -4516,7 +5197,8 @@ class HLibHandler(BaseHTTPRequestHandler):
                 role = str(body.get("photo_role") or "detail").strip()
                 if role not in VALID_PHOTO_ROLES:
                     role = "detail"
-                ph = store_photo_bytes(raw_b)
+                auto_align = bool(body.get("auto_align", True))
+                ph = store_photo_bytes(raw_b, auto_align=auto_align)
                 ts = now_iso()
                 with DB_LOCK:
                     conn = get_db()
@@ -4526,17 +5208,62 @@ class HLibHandler(BaseHTTPRequestHandler):
                         mx = conn.execute("SELECT COALESCE(MAX(sort_order), -1) AS m FROM book_photos WHERE book_id = ?", (bid,)).fetchone()["m"]
                         conn.execute(
                             """
-                            INSERT INTO book_photos (id, book_id, gphoto_media_id, source_url, file_name, thumb_name, width, height, photo_role, sort_order, captured_ts_ms, sha256, created_at)
-                            VALUES (?, ?, NULL, '', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            INSERT INTO book_photos (id, book_id, gphoto_media_id, source_url, file_name, thumb_name, width, height, photo_role, sort_order, captured_ts_ms, sha256, align_status, created_at)
+                            VALUES (?, ?, NULL, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                             """,
-                            (ph["id"], bid, ph["file_name"], ph["thumb_name"], ph["width"], ph["height"], role, mx + 1, int(time.time() * 1000), ph["sha256"], ts),
+                            (ph["id"], bid, ph["file_name"], ph["thumb_name"], ph["width"], ph["height"], role, mx + 1, int(time.time() * 1000), ph["sha256"], ph.get("align_status", ""), ts),
                         )
                         conn.execute("UPDATE books SET updated_at = ? WHERE id = ?", (ts, bid))
                         conn.commit()
                     finally:
                         conn.close()
                 note_edit_for_milestone_snapshot("Photo attached checkpoint")
-                self._send_json({"ok": True, "photo_id": ph["id"], "bootstrap": self._bootstrap_payload()})
+                self._send_json({"ok": True, "photo_id": ph["id"], "align_status": ph.get("align_status", ""), "bootstrap": self._bootstrap_payload()})
+                return
+
+            # Re-trim & square-align (or revert) a single photo
+            m_realign_ph = re.fullmatch(r"/api/photos/(ph_[0-9a-f]+)/realign", path)
+            if m_realign_ph:
+                pid = m_realign_ph.group(1)
+                mode = str(body.get("mode") or "align").strip().lower()
+                if mode not in ("align", "revert"):
+                    mode = "align"
+                res = realign_stored_photo(pid, mode=mode)
+                add_log(
+                    f"Photo {pid} {'reverted to original' if mode == 'revert' else 'trimmed & square-aligned'} ({res['width']}x{res['height']})",
+                    "success",
+                )
+                self._send_json({"ok": True, "result": res, "bootstrap": self._bootstrap_payload()})
+                return
+
+            # Re-trim & square-align (or revert) all photos on a book
+            m_realign_bk = re.fullmatch(r"/api/books/(bk_[0-9a-f]+)/realign", path)
+            if m_realign_bk:
+                bid = m_realign_bk.group(1)
+                mode = str(body.get("mode") or "align").strip().lower()
+                if mode not in ("align", "revert"):
+                    mode = "align"
+                with DB_LOCK:
+                    conn = get_db()
+                    try:
+                        if not conn.execute("SELECT 1 FROM books WHERE id = ?", (bid,)).fetchone():
+                            raise FileNotFoundError("Book not found")
+                        pids = [
+                            r["id"]
+                            for r in conn.execute(
+                                "SELECT id FROM book_photos WHERE book_id = ? ORDER BY sort_order ASC", (bid,)
+                            ).fetchall()
+                        ]
+                    finally:
+                        conn.close()
+                if not pids:
+                    raise ValueError("No photos attached to this volume")
+                results = [realign_stored_photo(pid, mode=mode) for pid in pids]
+                add_log(
+                    f"Re-aligned {len(results)} photo(s) on volume {bid} (mode={mode})",
+                    "success",
+                )
+                self._send_json({"ok": True, "results": results, "bootstrap": self._bootstrap_payload()})
                 return
 
             # Split one photo off a multi-photo book into its own newly scanned book
@@ -4569,7 +5296,11 @@ class HLibHandler(BaseHTTPRequestHandler):
                         conn.commit()
                     finally:
                         conn.close()
-                new_ph = store_photo_bytes(raw_bytes)
+                new_ph = store_photo_bytes(raw_bytes, auto_align=False)
+                old_orig = photos_dir() / f"{pid}_orig.jpg"
+                if old_orig.exists():
+                    (photos_dir() / f"{new_ph['id']}_orig.jpg").write_bytes(old_orig.read_bytes())
+                new_ph["align_status"] = target.get("align_status", "")
                 new_ph["gphoto_media_id"] = target.get("gphoto_media_id")
                 new_ph["captured_ts_ms"] = target.get("captured_ts_ms", 0)
                 res = create_book_from_stored_photos([new_ph], source_type="split")
@@ -5164,6 +5895,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--log-change-path", default="/", help="Deep-link path for --log-change-title (e.g. /?view=shelf)")
     p.add_argument("--log-change-version", default="", help="Optional version tag for --log-change-title")
     p.add_argument("--log-change-feedback", default="", help="Optional feedback ID linked to this site change")
+    p.add_argument("--realign-existing", action="store_true", help="Backup originals, trim background & square-align all existing photos, then exit")
     return p.parse_args(argv)
 
 
@@ -5190,6 +5922,25 @@ def main(argv: list[str] | None = None) -> None:
             feedback_id=args.log_change_feedback,
         )
         print(json.dumps({"ok": True, "changelog_entry": entry}, indent=2))
+        return
+
+    if args.realign_existing:
+        snap = SnapshotManager.create_snapshot(trigger="manual", label="Pre-realign photo backup")
+        with DB_LOCK:
+            conn = get_db()
+            try:
+                rows = conn.execute("SELECT id, book_id, width, height FROM book_photos ORDER BY created_at ASC").fetchall()
+            finally:
+                conn.close()
+        out_results = []
+        for r in rows:
+            res = realign_stored_photo(r["id"], mode="align")
+            out_results.append(res)
+            add_log(
+                f"Retroactively aligned {r['id']}: {r['width']}x{r['height']} -> {res['width']}x{res['height']} ({res['align_status']})",
+                "success" if res["align_status"] == "aligned" else "info",
+            )
+        print(json.dumps({"ok": True, "snapshot_id": snap["id"], "processed": len(out_results), "results": out_results}, indent=2))
         return
 
     SnapshotManager.ensure_baseline()
