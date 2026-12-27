@@ -592,6 +592,84 @@ class TestPhotoBookInventory(unittest.TestCase):
         self.assertLess(g_tl, 80)
         self.assertLess(b_tl, 80)
 
+    def test_mobile_qr_quicksnap_session_and_svg_qr_decode(self) -> None:
+        test_url = "https://catalog.example.org/snap?sid=sn_a1b2c3d4e5&group=Greenhouse"
+        mat = server.qr_matrix(test_url)
+        sz = len(mat)
+        self.assertGreaterEqual(sz, 21)
+        svg = server.build_qr_svg(test_url)
+        self.assertTrue(svg.startswith("<svg"))
+        self.assertIn("<path d=", svg)
+
+        # Verify pure-Python QR matrix decodes byte-for-byte via zbarimg when installed
+        zbar = shutil.which("zbarimg")
+        ffmpeg = shutil.which("ffmpeg")
+        if zbar and ffmpeg:
+            qz = 4
+            scale = 6
+            w = (sz + 2 * qz) * scale
+            rgb = bytearray([255] * (w * w * 3))
+            for r in range(sz):
+                for c in range(sz):
+                    if mat[r][c]:
+                        for dy in range(scale):
+                            for dx in range(scale):
+                                off = (((r + qz) * scale + dy) * w + ((c + qz) * scale + dx)) * 3
+                                rgb[off : off + 3] = b"\x00\x00\x00"
+            png = subprocess.run(
+                [
+                    ffmpeg, "-hide_banner", "-loglevel", "error",
+                    "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w}x{w}", "-i", "pipe:0",
+                    "-f", "image2pipe", "-vcodec", "png", "pipe:1",
+                ],
+                input=bytes(rgb), stdout=subprocess.PIPE, check=True,
+            ).stdout
+            decoded = subprocess.run(
+                [zbar, "--quiet", "--raw", "-"],
+                input=png, stdout=subprocess.PIPE, check=True,
+            ).stdout.decode("utf-8").strip()
+            self.assertEqual(decoded, test_url)
+
+        # Session lifecycle, heartbeat, live book recording, and optional SNAP_PIN
+        sess = server.get_or_create_snap_session(origin="https://catalog.example.org", custom_group="Greenhouse")
+        sid = sess["sid"]
+        self.assertTrue(sid.startswith("sn_"))
+        self.assertIn(f"/snap?sid={sid}", sess["snap_url"])
+        self.assertIn("group=Greenhouse", sess["snap_url"])
+        self.assertFalse(sess["phone_connected"])
+
+        hb = server.update_snap_session_heartbeat(sid=sid, origin="https://catalog.example.org", uploading_count=2, phone_label="iPhone")
+        self.assertTrue(hb["phone_connected"])
+        self.assertEqual(hb["phone_label"], "iPhone")
+        self.assertEqual(hb["uploading_count"], 2)
+
+        server.record_snap_session_books(
+            sid,
+            [{"book_id": "bk_9999999999", "title": "Dirr's Hardy Trees", "primary_specialty": "Arboriculture & Woody Plants", "isbn_13": "9781604692259", "thumb_url": "/api/photos/ph_1?thumb=1&v=abc"}],
+            origin="https://catalog.example.org",
+        )
+        sess2 = server.get_or_create_snap_session(sid=sid, origin="https://catalog.example.org")
+        self.assertEqual(len(sess2["books_created"]), 1)
+        self.assertEqual(sess2["books_created"][0]["title"], "Dirr's Hardy Trees")
+
+        with mock.patch.dict(os.environ, {"SNAP_PIN": ""}):
+            self.assertTrue(server.verify_snap_pin(""))
+        with mock.patch.dict(os.environ, {"SNAP_PIN": "4829"}):
+            self.assertFalse(server.verify_snap_pin("0000"))
+            self.assertTrue(server.verify_snap_pin("4829"))
+
+        # UI contracts on snap.html and index.html
+        base_dir = Path(__file__).resolve().parent
+        snap_html = (base_dir / "snap.html").read_text(encoding="utf-8")
+        self.assertIn('data-theme="parchment"', snap_html)
+        for token in ('id="stagedStrip"', 'id="rollBatchInput"', 'id="snapAutoAlign"', 'id="snapRapidMode"', 'id="btnQueueStagedBook"'):
+            self.assertIn(token, snap_html)
+        idx_html = (base_dir / "index.html").read_text(encoding="utf-8")
+        for token in ('id="btnPhoneSnap"', 'id="qrSnapModal"', 'id="qrSvgBox"'):
+            self.assertIn(token, idx_html)
+        panel_html = idx_html[idx_html.index('id="feedbackPanel"') : idx_html.index('id="feedbackCallout"')]
+        self.assertNotIn("<select", panel_html)
+
 
 if __name__ == "__main__":
     unittest.main()

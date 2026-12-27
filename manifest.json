@@ -1,0 +1,18 @@
+{
+  "name": "Photo Book Catalog Quick-Snap",
+  "short_name": "BookSnap",
+  "description": "Rapid mobile book cover & ISBN scanner with automatic background trimming and square alignment.",
+  "start_url": "/snap",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#f4efe4",
+  "theme_color": "#0f7a53",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}

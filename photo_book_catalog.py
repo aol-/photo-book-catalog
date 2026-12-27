@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """
-Photo Book Catalog — Photo-Centric Book Inventory & Google Photos Sync
-==============================================================================
+Photo Book Catalog — Photo-Centric Book Inventory & Mobile Quick-Snap
+=============================================================================
 Zero-pip-dependency Python 3 web service & Google Photos album sync engine.
 Runs locally on 127.0.0.1:8904 (or behind any reverse proxy) with optional
-built-in static frontend serving (`--static-dir`).
+built-in static frontend serving (`--static-dir`), including `/snap`.
 
 Core Pipeline:
   1. Background Google Photos shared album poller (90s interval +
@@ -690,7 +690,7 @@ def http_json(
 ) -> tuple[int, dict[str, str], Any]:
     data = None
     req_headers = dict(headers or {})
-    req_headers.setdefault("User-Agent", "PhotoBookCatalog/1.3 (+https://github.com/aol-/photo-book-catalog)")
+    req_headers.setdefault("User-Agent", "PhotoBookCatalog/1.4 (+https://github.com/aol-/photo-book-catalog)")
     if isinstance(body, dict):
         data = json.dumps(body).encode("utf-8")
         req_headers.setdefault("Content-Type", "application/json")
@@ -3030,11 +3030,25 @@ def create_book_from_stored_photos(
         finally:
             conn.close()
 
+    primary_thumb = ""
+    if stored_photos and primary_photo_id:
+        p0 = stored_photos[best_idx]
+        vtag = str(p0.get("sha256") or "")[:10]
+        primary_thumb = f"/api/photos/{primary_photo_id}?thumb=1&v={vtag}" if vtag else f"/api/photos/{primary_photo_id}?thumb=1"
     add_log(
         f"Cataloged '{record['title']}' [{record['primary_specialty']}] ({len(stored_photos)} photo(s), ISBN={record['isbn_13'] or 'n/a'})",
         "success",
     )
-    return {"book_id": book_id, "title": record["title"], "primary_specialty": record["primary_specialty"]}
+    return {
+        "book_id": book_id,
+        "title": record["title"],
+        "authors": record["authors"],
+        "primary_specialty": record["primary_specialty"],
+        "isbn_13": record["isbn_13"],
+        "primary_photo_id": primary_photo_id,
+        "thumb_url": primary_thumb,
+        "created_at": ts,
+    }
 
 
 def create_book_by_isbn_or_query(isbn_or_query: str, custom_group: str = "") -> dict[str, Any]:
@@ -3179,9 +3193,22 @@ def create_book_by_isbn_or_query(isbn_or_query: str, custom_group: str = "") -> 
         finally:
             conn.close()
 
+    primary_thumb = ""
+    if stored_photos and primary_photo_id:
+        vtag = str(stored_photos[0].get("sha256") or "")[:10]
+        primary_thumb = f"/api/photos/{primary_photo_id}?thumb=1&v={vtag}" if vtag else f"/api/photos/{primary_photo_id}?thumb=1"
     SnapshotManager.create_snapshot(trigger="auto_scan", label=f"ISBN Add: {record['title'][:48]}")
     add_log(f"Cataloged via ISBN/Query: '{record['title']}' (ISBN={record['isbn_13'] or 'n/a'})", "success")
-    return {"book_id": book_id, "title": record["title"]}
+    return {
+        "book_id": book_id,
+        "title": record["title"],
+        "authors": record["authors"],
+        "primary_specialty": record["primary_specialty"],
+        "isbn_13": record["isbn_13"],
+        "primary_photo_id": primary_photo_id,
+        "thumb_url": primary_thumb,
+        "created_at": ts,
+    }
 
 
 def run_album_scan(immediate: bool = False) -> dict[str, Any]:
@@ -4836,6 +4863,462 @@ def dispatch_feedback_to_discord_async(fb_item: dict[str, Any]) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Pure-Python ISO/IEC 18004 QR Code SVG Generator & Mobile Quick-Snap Sessions
+# ---------------------------------------------------------------------------
+
+QR_M_TABLE: dict[int, tuple[int, int, int, int, int, int, list[int]]] = {
+    1:  (26,  10, 1, 16, 0, 0,  []),
+    2:  (44,  16, 1, 28, 0, 0,  [6, 18]),
+    3:  (70,  26, 1, 44, 0, 0,  [6, 22]),
+    4:  (100, 18, 2, 32, 0, 0,  [6, 26]),
+    5:  (134, 24, 2, 43, 0, 0,  [6, 30]),
+    6:  (172, 16, 4, 27, 0, 0,  [6, 34]),
+    7:  (196, 18, 4, 31, 0, 0,  [6, 22, 38]),
+    8:  (242, 22, 2, 38, 2, 39, [6, 24, 42]),
+    9:  (292, 22, 3, 36, 2, 37, [6, 26, 46]),
+    10: (346, 26, 4, 43, 1, 44, [6, 28, 50]),
+}
+
+_QR_GF_EXP = [0] * 512
+_QR_GF_LOG = [0] * 256
+_qr_x = 1
+for _qr_i in range(255):
+    _QR_GF_EXP[_qr_i] = _qr_x
+    _QR_GF_LOG[_qr_x] = _qr_i
+    _qr_x <<= 1
+    if _qr_x & 0x100:
+        _qr_x ^= 0x11D
+for _qr_i in range(255, 512):
+    _QR_GF_EXP[_qr_i] = _QR_GF_EXP[_qr_i - 255]
+
+
+def _qr_gf_mul(a: int, b: int) -> int:
+    return 0 if (a == 0 or b == 0) else _QR_GF_EXP[_QR_GF_LOG[a] + _QR_GF_LOG[b]]
+
+
+def _qr_rs_encode(data: list[int], nsym: int) -> list[int]:
+    g = [1]
+    for i in range(nsym):
+        root = _QR_GF_EXP[i]
+        ng = [0] * (len(g) + 1)
+        for j, c in enumerate(g):
+            ng[j] ^= c
+            ng[j + 1] ^= _qr_gf_mul(c, root)
+        g = ng
+    res = list(data) + [0] * nsym
+    for i in range(len(data)):
+        coef = res[i]
+        if coef != 0:
+            for j in range(1, len(g)):
+                res[i + j] ^= _qr_gf_mul(g[j], coef)
+    return res[len(data):]
+
+
+def qr_matrix(text: str) -> list[list[int]]:
+    """Encodes UTF-8 text into a standard ISO/IEC 18004 QR Code matrix (Byte mode, ECC Level M)."""
+    raw = (text or "").encode("utf-8")
+    n = len(raw)
+    ver = 0
+    for v, info in QR_M_TABLE.items():
+        cap = info[2] * info[3] + info[4] * info[5]
+        cc_bits = 8 if v <= 9 else 16
+        if n <= (cap * 8 - 4 - cc_bits) // 8:
+            ver = v
+            break
+    if not ver:
+        raise ValueError("QR payload exceeds Version 10 ECC-M capacity")
+
+    _, ec_cw, nb1, dc1, nb2, dc2, aligns = QR_M_TABLE[ver]
+    total_data_cw = nb1 * dc1 + nb2 * dc2
+    cc_bits = 8 if ver <= 9 else 16
+
+    bits: list[int] = [0, 1, 0, 0]  # Byte mode indicator
+    for shift in range(cc_bits - 1, -1, -1):
+        bits.append((n >> shift) & 1)
+    for b in raw:
+        for shift in range(7, -1, -1):
+            bits.append((b >> shift) & 1)
+    max_bits = total_data_cw * 8
+    for _ in range(min(4, max_bits - len(bits))):
+        bits.append(0)
+    while len(bits) % 8 != 0:
+        bits.append(0)
+    codewords: list[int] = []
+    for i in range(0, len(bits), 8):
+        val = 0
+        for bit in bits[i : i + 8]:
+            val = (val << 1) | bit
+        codewords.append(val)
+    pads = (0xEC, 0x11)
+    pi = 0
+    while len(codewords) < total_data_cw:
+        codewords.append(pads[pi % 2])
+        pi += 1
+
+    blocks_d: list[list[int]] = []
+    blocks_e: list[list[int]] = []
+    pos = 0
+    for _ in range(nb1):
+        blk = codewords[pos : pos + dc1]
+        pos += dc1
+        blocks_d.append(blk)
+        blocks_e.append(_qr_rs_encode(blk, ec_cw))
+    for _ in range(nb2):
+        blk = codewords[pos : pos + dc2]
+        pos += dc2
+        blocks_d.append(blk)
+        blocks_e.append(_qr_rs_encode(blk, ec_cw))
+
+    final_cw: list[int] = []
+    for col in range(max(dc1, dc2)):
+        for blk in blocks_d:
+            if col < len(blk):
+                final_cw.append(blk[col])
+    for col in range(ec_cw):
+        for blk in blocks_e:
+            final_cw.append(blk[col])
+
+    stream_bits: list[int] = []
+    for cw in final_cw:
+        for shift in range(7, -1, -1):
+            stream_bits.append((cw >> shift) & 1)
+    rem_bits = {2: 7, 3: 7, 4: 7, 5: 7, 6: 7}.get(ver, 0)
+    stream_bits.extend([0] * rem_bits)
+
+    size = 17 + 4 * ver
+    mat = [[0] * size for _ in range(size)]
+    is_fn = [[False] * size for _ in range(size)]
+
+    def set_fn(r: int, c: int, val: int) -> None:
+        if 0 <= r < size and 0 <= c < size:
+            mat[r][c] = val
+            is_fn[r][c] = True
+
+    def place_finder(tr: int, tc: int) -> None:
+        for dr in range(-1, 8):
+            for dc in range(-1, 8):
+                if 0 <= dr <= 6 and 0 <= dc <= 6:
+                    v = 1 if (dr in (0, 6) or dc in (0, 6) or (2 <= dr <= 4 and 2 <= dc <= 4)) else 0
+                else:
+                    v = 0
+                set_fn(tr + dr, tc + dc, v)
+
+    place_finder(0, 0)
+    place_finder(0, size - 7)
+    place_finder(size - 7, 0)
+
+    for i in range(8, size - 8):
+        set_fn(6, i, 1 if i % 2 == 0 else 0)
+        set_fn(i, 6, 1 if i % 2 == 0 else 0)
+
+    for ar in aligns:
+        for ac in aligns:
+            if (ar < 9 and ac < 9) or (ar < 9 and ac > size - 10) or (ar > size - 10 and ac < 9):
+                continue
+            for dr in range(-2, 3):
+                for dc in range(-2, 3):
+                    set_fn(ar + dr, ac + dc, 1 if (max(abs(dr), abs(dc)) in (0, 2)) else 0)
+
+    for i in range(9):
+        if i != 6:
+            if not is_fn[8][i]:
+                set_fn(8, i, 0)
+            if not is_fn[i][8]:
+                set_fn(i, 8, 0)
+    for i in range(8):
+        set_fn(8, size - 1 - i, 0)
+        set_fn(size - 1 - i, 8, 0)
+    set_fn(size - 8, 8, 1)  # Dark module
+
+    if ver >= 7:
+        vinfo = ver << 12
+        rem = vinfo
+        for i in range(17, 11, -1):
+            if rem & (1 << i):
+                rem ^= 0x1F25 << (i - 12)
+        vbits = vinfo | rem
+        for i in range(18):
+            b = (vbits >> i) & 1
+            r, c = size - 11 + (i % 3), i // 3
+            set_fn(r, c, b)
+            set_fn(c, r, b)
+
+    bi = 0
+    up = True
+    col = size - 1
+    while col > 0:
+        if col == 6:
+            col -= 1
+        rows = range(size - 1, -1, -1) if up else range(size)
+        for r in rows:
+            for dc in (0, -1):
+                cc = col + dc
+                if not is_fn[r][cc]:
+                    mat[r][cc] = stream_bits[bi] if bi < len(stream_bits) else 0
+                    bi += 1
+        up = not up
+        col -= 2
+
+    def write_format(m: list[list[int]], mask_id: int) -> None:
+        # ECC Level M = 00; BCH(15,5) poly 0x537 XOR 0x5412, written MSB-first
+        data5 = (0b00 << 3) | mask_id
+        rem = data5 << 10
+        for i in range(14, 9, -1):
+            if rem & (1 << i):
+                rem ^= 0x537 << (i - 10)
+        fmt = ((data5 << 10) | rem) ^ 0x5412
+        coords_tl = [
+            (8, 0), (8, 1), (8, 2), (8, 3), (8, 4), (8, 5), (8, 7), (8, 8),
+            (7, 8), (5, 8), (4, 8), (3, 8), (2, 8), (1, 8), (0, 8),
+        ]
+        for idx, (r, c) in enumerate(coords_tl):
+            m[r][c] = (fmt >> (14 - idx)) & 1
+        for k in range(7):
+            m[size - 1 - k][8] = (fmt >> (14 - k)) & 1
+        for k in range(8):
+            m[8][size - 8 + k] = (fmt >> (7 - k)) & 1
+
+    mask_fns = [
+        lambda r, c: (r + c) % 2 == 0,
+        lambda r, c: r % 2 == 0,
+        lambda r, c: c % 3 == 0,
+        lambda r, c: (r + c) % 3 == 0,
+    ]
+    best_m: list[list[int]] = mat
+    best_pen = 10**9
+    for mid, fn in enumerate(mask_fns):
+        cand = [row[:] for row in mat]
+        for r in range(size):
+            for c in range(size):
+                if not is_fn[r][c] and fn(r, c):
+                    cand[r][c] ^= 1
+        write_format(cand, mid)
+        pen = 0
+        for r in range(size):
+            run = 1
+            for c in range(1, size):
+                if cand[r][c] == cand[r][c - 1]:
+                    run += 1
+                    if run == 5:
+                        pen += 3
+                    elif run > 5:
+                        pen += 1
+                else:
+                    run = 1
+        if pen < best_pen:
+            best_pen = pen
+            best_m = cand
+    return best_m
+
+
+def build_qr_svg(
+    text: str,
+    module_px: int = 7,
+    quiet_modules: int = 4,
+    dark: str = "#0b2e1f",
+    light: str = "#ffffff",
+) -> str:
+    """Renders a crisp single-path inline SVG QR code with standard 4-module quiet zone."""
+    mat = qr_matrix(text)
+    sz = len(mat)
+    dim = (sz + 2 * quiet_modules) * module_px
+    cmds: list[str] = []
+    for r in range(sz):
+        c = 0
+        y = (r + quiet_modules) * module_px
+        while c < sz:
+            if mat[r][c]:
+                start = c
+                while c < sz and mat[r][c]:
+                    c += 1
+                x = (start + quiet_modules) * module_px
+                w = (c - start) * module_px
+                cmds.append(f"M{x} {y}h{w}v{module_px}h-{w}z")
+            else:
+                c += 1
+    path_d = "".join(cmds)
+    return (
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {dim} {dim}" '
+        f'width="{dim}" height="{dim}" role="img" aria-label="Quick-Snap QR Code" shape-rendering="crispEdges">'
+        f'<rect width="{dim}" height="{dim}" fill="{light}"/>'
+        f'<path d="{path_d}" fill="{dark}"/>'
+        f"</svg>"
+    )
+
+
+SNAP_LOCK = threading.Lock()
+SNAP_SESSIONS: dict[str, dict[str, Any]] = {}
+SNAP_SID_RE = re.compile(r"^sn_[0-9a-f]{6,20}$")
+
+
+def verify_snap_pin(provided_pin: str) -> bool:
+    expected = os.environ.get("SNAP_PIN", "").strip()
+    if not expected:
+        return True
+    return hmac.compare_digest(expected, (provided_pin or "").strip())
+
+
+def resolve_public_origin(handler: BaseHTTPRequestHandler | None = None) -> str:
+    env_url = os.environ.get("PUBLIC_APP_URL", "").strip().rstrip("/")
+    if env_url:
+        return env_url
+    if handler is not None:
+        host = (handler.headers.get("X-Forwarded-Host") or handler.headers.get("Host") or "").strip()
+        proto = (handler.headers.get("X-Forwarded-Proto") or "http").strip().lower()
+        if proto not in ("http", "https"):
+            proto = "http"
+        if host:
+            return f"{proto}://{host}".rstrip("/")
+    return f"http://127.0.0.1:{PORT}"
+
+
+def _prune_snap_sessions_locked() -> None:
+    cutoff = time.time() - 86400.0
+    stale = [k for k, v in SNAP_SESSIONS.items() if float(v.get("_ts", 0)) < cutoff]
+    for k in stale:
+        SNAP_SESSIONS.pop(k, None)
+    if len(SNAP_SESSIONS) > 100:
+        ordered = sorted(SNAP_SESSIONS.items(), key=lambda kv: float(kv[1].get("_ts", 0)))
+        for k, _ in ordered[: len(SNAP_SESSIONS) - 100]:
+            SNAP_SESSIONS.pop(k, None)
+
+
+def _format_snap_session_view(raw: dict[str, Any], origin: str) -> dict[str, Any]:
+    sid = raw["sid"]
+    group = str(raw.get("custom_group") or "").strip()
+    snap_url = f"{origin.rstrip('/')}/snap?sid={sid}"
+    if group:
+        snap_url += f"&group={urllib.parse.quote(group)}"
+    return {
+        "sid": sid,
+        "snap_url": snap_url,
+        "qr_svg": build_qr_svg(snap_url),
+        "custom_group": group,
+        "created_at": raw["created_at"],
+        "last_seen_at": raw["last_seen_at"],
+        "phone_connected": bool(raw.get("phone_connected")),
+        "phone_label": str(raw.get("phone_label") or ""),
+        "uploading_count": int(raw.get("uploading_count") or 0),
+        "books_created": list(raw.get("books_created") or []),
+    }
+
+
+def get_or_create_snap_session(
+    sid: str = "",
+    origin: str = "",
+    custom_group: str = "",
+) -> dict[str, Any]:
+    clean_sid = sid.strip() if SNAP_SID_RE.match((sid or "").strip()) else ""
+    clean_origin = (origin or resolve_public_origin(None)).rstrip("/")
+    clean_group = (custom_group or "").strip()[:80]
+    now_t = time.time()
+    ts = now_iso()
+
+    with SNAP_LOCK:
+        _prune_snap_sessions_locked()
+        if clean_sid and clean_sid in SNAP_SESSIONS:
+            sess = SNAP_SESSIONS[clean_sid]
+            sess["_ts"] = now_t
+            if custom_group is not None and custom_group != "":
+                sess["custom_group"] = clean_group
+            elif custom_group == "" and not sess.get("phone_connected"):
+                # Allow desktop clearing the optional Shelf tag
+                sess["custom_group"] = ""
+        else:
+            new_sid = clean_sid or make_id("sn")
+            sess = {
+                "sid": new_sid,
+                "custom_group": clean_group,
+                "created_at": ts,
+                "last_seen_at": "",
+                "phone_connected": False,
+                "phone_label": "",
+                "uploading_count": 0,
+                "books_created": [],
+                "_ts": now_t,
+            }
+            SNAP_SESSIONS[new_sid] = sess
+        return _format_snap_session_view(sess, clean_origin)
+
+
+def update_snap_session_heartbeat(
+    sid: str,
+    origin: str = "",
+    uploading_count: int = 0,
+    custom_group: str = "",
+    phone_label: str = "",
+) -> dict[str, Any]:
+    clean_sid = sid.strip() if SNAP_SID_RE.match((sid or "").strip()) else make_id("sn")
+    clean_origin = (origin or resolve_public_origin(None)).rstrip("/")
+    now_t = time.time()
+    ts = now_iso()
+
+    with SNAP_LOCK:
+        _prune_snap_sessions_locked()
+        sess = SNAP_SESSIONS.get(clean_sid)
+        if not sess:
+            sess = {
+                "sid": clean_sid,
+                "custom_group": (custom_group or "").strip()[:80],
+                "created_at": ts,
+                "last_seen_at": ts,
+                "phone_connected": True,
+                "phone_label": (phone_label or "Phone Scanner").strip()[:60],
+                "uploading_count": max(0, int(uploading_count)),
+                "books_created": [],
+                "_ts": now_t,
+            }
+            SNAP_SESSIONS[clean_sid] = sess
+        else:
+            sess["phone_connected"] = True
+            sess["last_seen_at"] = ts
+            sess["uploading_count"] = max(0, int(uploading_count))
+            if phone_label:
+                sess["phone_label"] = phone_label.strip()[:60]
+            if custom_group:
+                sess["custom_group"] = custom_group.strip()[:80]
+            sess["_ts"] = now_t
+        return _format_snap_session_view(sess, clean_origin)
+
+
+def record_snap_session_books(
+    sid: str,
+    created_books: list[dict[str, Any]],
+    origin: str = "",
+) -> None:
+    clean_sid = (sid or "").strip()
+    if not SNAP_SID_RE.match(clean_sid) or not created_books:
+        return
+    now_t = time.time()
+    ts = now_iso()
+    with SNAP_LOCK:
+        _prune_snap_sessions_locked()
+        sess = SNAP_SESSIONS.get(clean_sid)
+        if not sess:
+            sess = {
+                "sid": clean_sid,
+                "custom_group": "",
+                "created_at": ts,
+                "last_seen_at": ts,
+                "phone_connected": True,
+                "phone_label": "Phone Scanner",
+                "uploading_count": 0,
+                "books_created": [],
+                "_ts": now_t,
+            }
+            SNAP_SESSIONS[clean_sid] = sess
+        sess["phone_connected"] = True
+        sess["last_seen_at"] = ts
+        sess["_ts"] = now_t
+        existing_ids = {b.get("book_id") for b in sess["books_created"]}
+        for b in created_books:
+            if b.get("book_id") and b["book_id"] not in existing_ids:
+                sess["books_created"].insert(0, b)
+                existing_ids.add(b["book_id"])
+        sess["books_created"] = sess["books_created"][:50]
+
+
+# ---------------------------------------------------------------------------
 # HTTP Server & REST API
 # ---------------------------------------------------------------------------
 
@@ -4987,6 +5470,43 @@ class HLibHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True, "changelog": entries})
                 return
 
+            if path == "/api/snap/info":
+                with DB_LOCK:
+                    conn = get_db()
+                    try:
+                        total_books = int(conn.execute("SELECT COUNT(*) AS c FROM books").fetchone()["c"])
+                    finally:
+                        conn.close()
+                self._send_json(
+                    {
+                        "ok": True,
+                        "collection_name": COLLECTION_NAME,
+                        "total_books": total_books,
+                        "pin_required": bool(os.environ.get("SNAP_PIN", "").strip()),
+                    }
+                )
+                return
+
+            if path == "/api/snap/session":
+                sid = (qs.get("sid", [""])[0] or "").strip()
+                group = (qs.get("group", [""])[0] or "").strip()[:80]
+                origin = resolve_public_origin(self)
+                sess = get_or_create_snap_session(sid=sid, origin=origin, custom_group=group)
+                self._send_json({"ok": True, "session": sess})
+                return
+
+            if path == "/api/snap/qr.svg":
+                sid = (qs.get("sid", [""])[0] or "").strip()
+                group = (qs.get("group", [""])[0] or "").strip()[:80]
+                origin = resolve_public_origin(self)
+                sess = get_or_create_snap_session(sid=sid, origin=origin, custom_group=group)
+                self._send_bytes(
+                    sess["qr_svg"].encode("utf-8"),
+                    "image/svg+xml; charset=utf-8",
+                    cache_control="no-store",
+                )
+                return
+
             if path == "/api/feedback":
                 with DB_LOCK:
                     cat = get_full_catalog()
@@ -5099,7 +5619,12 @@ class HLibHandler(BaseHTTPRequestHandler):
 
             # Optional local static file serving (for standalone open-source execution)
             if STATIC_DIR is not None and not path.startswith("/api/"):
-                rel = "index.html" if path in ("", "/") else path.lstrip("/")
+                if path in ("", "/"):
+                    rel = "index.html"
+                elif path in ("/snap", "/snap/"):
+                    rel = "snap.html"
+                else:
+                    rel = path.lstrip("/")
                 target = (STATIC_DIR / rel).resolve()
                 if str(target).startswith(str(STATIC_DIR.resolve())) and target.is_file():
                     ctype, _ = mimetypes.guess_type(str(target))
@@ -5154,7 +5679,40 @@ class HLibHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": res.get("ok", True), "sync": res, "bootstrap": self._bootstrap_payload()})
                 return
 
+            if path == "/api/snap/session":
+                sid = str(body.get("sid") or "").strip()
+                group = str(body.get("custom_group") or body.get("group") or "").strip()[:80]
+                origin = resolve_public_origin(self)
+                sess = get_or_create_snap_session(sid=sid, origin=origin, custom_group=group)
+                self._send_json({"ok": True, "session": sess})
+                return
+
+            if path == "/api/snap/heartbeat":
+                if not verify_snap_pin(str(body.get("pin") or "")):
+                    self._send_json({"ok": False, "error": "Invalid Quick-Snap PIN"}, 403)
+                    return
+                sid = str(body.get("sid") or "").strip()
+                group = str(body.get("custom_group") or "").strip()[:80]
+                phone_label = str(body.get("phone_label") or "").strip()[:60]
+                uploading_count = max(0, min(99, int(body.get("uploading_count") or 0)))
+                origin = resolve_public_origin(self)
+                sess = update_snap_session_heartbeat(
+                    sid=sid,
+                    origin=origin,
+                    uploading_count=uploading_count,
+                    custom_group=group,
+                    phone_label=phone_label,
+                )
+                self._send_json({"ok": True, "session": sess})
+                return
+
             if path == "/api/books/upload":
+                source_type = str(body.get("source_type") or "direct_upload").strip()
+                if source_type not in ("direct_upload", "mobile_snap"):
+                    source_type = "direct_upload"
+                if source_type == "mobile_snap" and not verify_snap_pin(str(body.get("pin") or "")):
+                    self._send_json({"ok": False, "error": "Invalid Quick-Snap PIN"}, 403)
+                    return
                 images = body.get("images") or []
                 if not isinstance(images, list) or not images:
                     raise ValueError("Provide at least one image in 'images'")
@@ -5163,6 +5721,7 @@ class HLibHandler(BaseHTTPRequestHandler):
                     group_mode = "auto"
                 custom_group = str(body.get("custom_group") or "").strip()
                 auto_align = bool(body.get("auto_align", True))
+                snap_sid = str(body.get("snap_session_id") or "").strip()
                 stored: list[dict[str, Any]] = []
                 base_ms = int(time.time() * 1000)
                 for idx, item in enumerate(images[:20]):
@@ -5172,21 +5731,36 @@ class HLibHandler(BaseHTTPRequestHandler):
                     stored.append(ph)
                 groups = partition_photos_into_books(stored, mode=group_mode)
                 created = [
-                    create_book_from_stored_photos(grp, source_type="direct_upload", custom_group=custom_group)
+                    create_book_from_stored_photos(grp, source_type=source_type, custom_group=custom_group)
                     for grp in groups
                 ]
+                if snap_sid:
+                    record_snap_session_books(snap_sid, created, origin=resolve_public_origin(self))
                 SnapshotManager.create_snapshot(
                     trigger="auto_scan",
-                    label=f"Photo Upload: +{len(created)} volume(s)",
+                    label=f"{'Mobile Snap' if source_type == 'mobile_snap' else 'Photo Upload'}: +{len(created)} volume(s)",
                 )
-                self._send_json({"ok": True, "created": created, "bootstrap": self._bootstrap_payload()})
+                resp_payload: dict[str, Any] = {"ok": True, "created": created}
+                if not body.get("compact"):
+                    resp_payload["bootstrap"] = self._bootstrap_payload()
+                self._send_json(resp_payload)
                 return
 
             if path == "/api/books/isbn":
+                source_type = str(body.get("source_type") or "isbn_lookup").strip()
+                if source_type == "mobile_snap" and not verify_snap_pin(str(body.get("pin") or "")):
+                    self._send_json({"ok": False, "error": "Invalid Quick-Snap PIN"}, 403)
+                    return
                 q = str(body.get("query") or body.get("isbn") or "").strip()
                 custom_group = str(body.get("custom_group") or "").strip()
+                snap_sid = str(body.get("snap_session_id") or "").strip()
                 res = create_book_by_isbn_or_query(q, custom_group=custom_group)
-                self._send_json({"ok": True, "created": res, "bootstrap": self._bootstrap_payload()})
+                if snap_sid:
+                    record_snap_session_books(snap_sid, [res], origin=resolve_public_origin(self))
+                resp_payload = {"ok": True, "created": res}
+                if not body.get("compact"):
+                    resp_payload["bootstrap"] = self._bootstrap_payload()
+                self._send_json(resp_payload)
                 return
 
             # Attach photo to existing book

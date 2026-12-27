@@ -1,0 +1,1005 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="parchment">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, viewport-fit=cover">
+  <meta name="robots" content="noindex, nofollow, noarchive">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="BookSnap">
+  <meta name="theme-color" id="metaThemeColor" content="#f4efe4">
+  <title>Mobile Quick-Snap // Photo Book Catalog</title>
+  <link rel="manifest" href="/manifest.json">
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
+  <style>
+    :root, html[data-theme="parchment"] {
+      --bg: #f4efe4;
+      --bg-grad: radial-gradient(circle at 20% 0%, rgba(15, 122, 83, 0.08), transparent 45%), #f4efe4;
+      --panel: #fffdf8;
+      --panel-soft: #f6f1e6;
+      --border: rgba(34, 48, 39, 0.14);
+      --border-strong: rgba(34, 48, 39, 0.28);
+      --text: #1c2821;
+      --text-soft: #43554b;
+      --muted: #6c7c73;
+      --emerald: #0f7a53;
+      --emerald-dim: rgba(15, 122, 83, 0.12);
+      --gold: #a16207;
+      --gold-dim: rgba(161, 98, 7, 0.12);
+      --rose: #be123c;
+      --rose-dim: rgba(190, 18, 60, 0.10);
+      --input-bg: #ffffff;
+      --shadow: 0 8px 24px rgba(24, 34, 28, 0.08);
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      --serif: Georgia, "Times New Roman", serif;
+    }
+    html[data-theme="dark"] {
+      --bg: #08120e;
+      --bg-grad: radial-gradient(circle at 20% 0%, rgba(52, 211, 153, 0.10), transparent 45%), #08120e;
+      --panel: #101e18;
+      --panel-soft: #152720;
+      --border: rgba(167, 243, 208, 0.14);
+      --border-strong: rgba(167, 243, 208, 0.28);
+      --text: #ebf5f0;
+      --text-soft: #b6cfc3;
+      --muted: #7f9d90;
+      --emerald: #34d399;
+      --emerald-dim: rgba(52, 211, 153, 0.14);
+      --gold: #fbbf24;
+      --gold-dim: rgba(251, 191, 36, 0.14);
+      --rose: #fb7185;
+      --rose-dim: rgba(251, 113, 133, 0.14);
+      --input-bg: #0c1713;
+      --shadow: 0 12px 30px rgba(0, 0, 0, 0.45);
+    }
+
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    html, body {
+      margin: 0; padding: 0; min-height: 100%;
+      background: var(--bg-grad); color: var(--text);
+      font-family: var(--sans); line-height: 1.45;
+    }
+    body {
+      padding: env(safe-area-inset-top) 0 calc(28px + env(safe-area-inset-bottom));
+    }
+
+    .app {
+      max-width: 560px; margin: 0 auto; padding: 10px 12px 24px;
+      display: flex; flex-direction: column; gap: 10px;
+    }
+
+    /* Compact Sticky Header */
+    .topbar {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+      padding: 9px 12px; box-shadow: var(--shadow);
+      position: sticky; top: calc(6px + env(safe-area-inset-top)); z-index: 30;
+    }
+    .brand { display: flex; align-items: center; gap: 8px; min-width: 0; }
+    .brand img { width: 24px; height: 24px; flex-shrink: 0; }
+    .brand-copy { min-width: 0; }
+    .brand-title {
+      font-family: var(--mono); font-size: 0.78rem; font-weight: 800;
+      letter-spacing: 0.04em; color: var(--emerald); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .brand-sub {
+      font-family: var(--mono); font-size: 0.64rem; color: var(--muted);
+      display: flex; align-items: center; gap: 5px;
+    }
+    .dot {
+      width: 7px; height: 7px; border-radius: 50%; background: var(--emerald); display: inline-block; flex-shrink: 0;
+    }
+    .dot.busy { background: var(--gold); animation: pulse 1s infinite; }
+    @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.35; } }
+    .top-acts { display: flex; gap: 6px; flex-shrink: 0; }
+
+    .btn {
+      appearance: none; border: 1px solid var(--border-strong); background: var(--panel);
+      color: var(--text); border-radius: 9px; padding: 8px 12px;
+      font-family: var(--mono); font-size: 0.72rem; font-weight: 700; cursor: pointer;
+      display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+      text-decoration: none; transition: transform 0.08s ease, background 0.15s ease, border-color 0.15s ease;
+    }
+    .btn:active { transform: scale(0.97); }
+    .btn:disabled { opacity: 0.48; cursor: not-allowed; }
+    .btn-sm { padding: 6px 9px; font-size: 0.68rem; }
+    .btn-primary { background: var(--emerald); color: #ffffff; border-color: var(--emerald); }
+    html[data-theme="dark"] .btn-primary { color: #051811; }
+    .btn-gold { background: var(--gold-dim); color: var(--gold); border-color: rgba(161, 98, 7, 0.35); }
+    .btn-rose { background: var(--rose-dim); color: var(--rose); border-color: rgba(190, 18, 60, 0.35); }
+
+    .card {
+      background: var(--panel); border: 1px solid var(--border); border-radius: 13px;
+      padding: 12px; box-shadow: var(--shadow);
+    }
+
+    /* Options Row */
+    .opts-grid { display: flex; flex-direction: column; gap: 8px; }
+    .shelf-row { display: flex; gap: 8px; align-items: center; }
+    .shelf-row input {
+      flex: 1; min-width: 0; padding: 9px 11px; border-radius: 9px;
+      border: 1px solid var(--border-strong); background: var(--input-bg); color: var(--text);
+      font-size: 0.88rem;
+    }
+    .toggle-pills { display: flex; flex-wrap: wrap; gap: 7px; }
+    .pill-toggle {
+      flex: 1; min-width: 145px; display: flex; align-items: center; justify-content: center; gap: 6px;
+      padding: 8px 10px; border-radius: 9px; border: 1px solid var(--border-strong);
+      background: var(--panel-soft); color: var(--text-soft); font-family: var(--mono);
+      font-size: 0.69rem; font-weight: 700; cursor: pointer; user-select: none;
+    }
+    .pill-toggle input { display: none; }
+    .pill-toggle.active {
+      background: var(--emerald-dim); border-color: var(--emerald); color: var(--emerald);
+    }
+    .pill-toggle.rapid.active {
+      background: var(--gold-dim); border-color: var(--gold); color: var(--gold);
+    }
+
+    /* Camera Stage */
+    .cam-card { padding: 10px; display: flex; flex-direction: column; gap: 10px; }
+    .viewfinder {
+      position: relative; width: 100%; aspect-ratio: 3 / 4; max-height: 54vh;
+      border-radius: 11px; overflow: hidden; background: #07110d;
+      display: flex; align-items: center; justify-content: center;
+      border: 1px solid var(--border-strong);
+    }
+    .viewfinder video { width: 100%; height: 100%; object-fit: cover; display: block; }
+    .cam-placeholder {
+      position: absolute; inset: 0; display: flex; flex-direction: column;
+      align-items: center; justify-content: center; gap: 10px; padding: 18px;
+      text-align: center; color: #d6ece1; background: radial-gradient(circle at 50% 40%, #102a20, #060e0b);
+    }
+    .cam-placeholder.hidden { display: none; }
+    .cam-overlay {
+      position: absolute; inset: 0; pointer-events: none;
+      display: flex; align-items: center; justify-content: center;
+    }
+    .cam-guide {
+      position: relative; width: 76%; height: 82%;
+      box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.36);
+      border: 1px dashed rgba(52, 211, 153, 0.68); border-radius: 6px;
+    }
+    .cam-guide::before, .cam-guide::after {
+      content: ''; position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
+      background: rgba(52, 211, 153, 0.5);
+    }
+    .cam-guide::before { width: 20px; height: 1px; }
+    .cam-guide::after { width: 1px; height: 20px; }
+    .corner { position: absolute; width: 24px; height: 24px; border-color: #34d399; border-style: solid; }
+    .corner.tl { top: -2px; left: -2px; border-width: 3px 0 0 3px; }
+    .corner.tr { top: -2px; right: -2px; border-width: 3px 3px 0 0; }
+    .corner.br { bottom: -2px; right: -2px; border-width: 0 3px 3px 0; }
+    .corner.bl { bottom: -2px; left: -2px; border-width: 0 0 3px 3px; }
+
+    .cam-hud-top {
+      position: absolute; top: 8px; left: 8px; right: 8px;
+      display: flex; justify-content: space-between; gap: 6px; z-index: 4;
+    }
+    .cam-chip {
+      background: rgba(5, 18, 13, 0.78); color: #ecfdf5; border: 1px solid rgba(52, 211, 153, 0.45);
+      border-radius: 99px; padding: 5px 10px; font-family: var(--mono); font-size: 0.66rem; font-weight: 700;
+      cursor: pointer; backdrop-filter: blur(4px);
+    }
+    .cam-caption {
+      position: absolute; bottom: 8px; left: 50%; transform: translateX(-50%);
+      background: rgba(4, 15, 11, 0.80); color: #e2f5ec; padding: 4px 11px; border-radius: 99px;
+      font-family: var(--mono); font-size: 0.63rem; white-space: nowrap; max-width: 94%;
+      overflow: hidden; text-overflow: ellipsis; pointer-events: none; z-index: 4;
+    }
+    .isbn-detect-pill {
+      position: absolute; bottom: 38px; left: 50%; transform: translateX(-50%);
+      background: #0f7a53; color: #fff; border: 1px solid #6ee7b7; border-radius: 99px;
+      padding: 6px 13px; font-family: var(--mono); font-size: 0.72rem; font-weight: 800;
+      cursor: pointer; z-index: 6; box-shadow: 0 4px 16px rgba(0, 0, 0, 0.45);
+      display: none; white-space: nowrap;
+    }
+    .isbn-detect-pill.show { display: inline-flex; align-items: center; gap: 6px; }
+    .cam-flash {
+      position: absolute; inset: 0; background: #ffffff; opacity: 0; pointer-events: none; z-index: 8;
+      transition: opacity 0.2s ease;
+    }
+    .cam-flash.active { opacity: 0.78; transition: none; }
+
+    /* Big Thumb Shutter + Send Row */
+    .shutter-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    .shutter-btn {
+      padding: 14px 12px; font-size: 0.82rem; border-radius: 12px; font-weight: 800;
+      letter-spacing: 0.03em; min-height: 52px;
+    }
+
+    /* Current Book Staged Shots */
+    .staged-wrap {
+      border: 1px dashed var(--border-strong); border-radius: 10px;
+      background: var(--panel-soft); padding: 9px 10px;
+    }
+    .staged-hdr {
+      display: flex; justify-content: space-between; align-items: center; gap: 8px;
+      font-family: var(--mono); font-size: 0.67rem; font-weight: 700; color: var(--text-soft);
+      margin-bottom: 7px;
+    }
+    .staged-strip { display: flex; gap: 8px; overflow-x: auto; padding-bottom: 2px; min-height: 68px; align-items: center; }
+    .staged-empty { font-size: 0.77rem; color: var(--muted); }
+    .shot-chip {
+      position: relative; flex-shrink: 0; width: 58px; height: 74px;
+      border-radius: 7px; overflow: hidden; border: 1px solid var(--border-strong); background: var(--panel);
+    }
+    .shot-chip img { width: 100%; height: 100%; object-fit: cover; display: block; }
+    .shot-chip button {
+      position: absolute; top: 2px; right: 2px; width: 19px; height: 19px; border-radius: 50%;
+      border: none; background: rgba(0,0,0,0.72); color: #fff; font-size: 0.72rem; line-height: 1;
+      cursor: pointer; display: flex; align-items: center; justify-content: center; padding: 0;
+    }
+    .shot-chip span {
+      position: absolute; bottom: 0; left: 0; right: 0; background: rgba(0,0,0,0.68); color: #fff;
+      font-family: var(--mono); font-size: 0.54rem; text-align: center; padding: 1px 0;
+    }
+
+    /* Direct Native Camera & Photo Roll Batch Pickers */
+    .picker-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    .picker-btn {
+      padding: 12px 10px; border-radius: 10px; min-height: 48px; flex-direction: column; gap: 3px;
+      text-align: center;
+    }
+    .picker-btn small { font-family: var(--sans); font-weight: 500; font-size: 0.68rem; color: var(--muted); }
+
+    .batch-mode-row {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+      margin-top: 8px; font-size: 0.74rem; color: var(--text-soft);
+    }
+    .batch-mode-row select {
+      flex: 1; min-width: 170px; padding: 7px 9px; border-radius: 8px;
+      border: 1px solid var(--border-strong); background: var(--input-bg); color: var(--text);
+      font-size: 0.78rem;
+    }
+
+    /* Quick ISBN Drawer */
+    details.isbn-box summary {
+      cursor: pointer; font-family: var(--mono); font-size: 0.72rem; font-weight: 700;
+      color: var(--emerald); list-style: none; display: flex; align-items: center; justify-content: space-between;
+    }
+    details.isbn-box summary::-webkit-details-marker { display: none; }
+    .isbn-form { display: flex; gap: 8px; margin-top: 10px; }
+    .isbn-form input {
+      flex: 1; min-width: 0; padding: 9px 11px; border-radius: 9px;
+      border: 1px solid var(--border-strong); background: var(--input-bg); color: var(--text); font-size: 0.88rem;
+    }
+
+    /* PIN Bar (only when SNAP_PIN configured) */
+    .pin-banner {
+      display: none; border: 1px solid var(--gold); background: var(--gold-dim);
+      border-radius: 10px; padding: 10px 12px; gap: 8px; align-items: center; flex-wrap: wrap;
+    }
+    .pin-banner.show { display: flex; }
+    .pin-banner input {
+      flex: 1; min-width: 130px; padding: 8px 10px; border-radius: 8px;
+      border: 1px solid var(--border-strong); background: var(--input-bg); color: var(--text);
+    }
+
+    /* Background Upload Queue & Cataloged Feed */
+    .queue-hdr {
+      display: flex; justify-content: space-between; align-items: center; gap: 8px;
+      font-family: var(--mono); font-size: 0.72rem; font-weight: 800; color: var(--text-soft);
+      margin-bottom: 8px;
+    }
+    .queue-list { display: flex; flex-direction: column; gap: 8px; }
+    .job-item {
+      display: flex; gap: 10px; align-items: center;
+      padding: 9px 10px; border-radius: 10px; border: 1px solid var(--border); background: var(--panel-soft);
+    }
+    .job-thumb {
+      width: 48px; height: 64px; border-radius: 6px; object-fit: contain; background: var(--panel);
+      border: 1px solid var(--border); flex-shrink: 0; padding: 2px;
+    }
+    .job-body { flex: 1; min-width: 0; }
+    .job-title { font-family: var(--serif); font-weight: 700; font-size: 0.94rem; color: var(--text); line-height: 1.2; }
+    .job-meta { font-family: var(--mono); font-size: 0.66rem; color: var(--muted); margin-top: 3px; word-break: break-word; }
+    .job-badge {
+      font-family: var(--mono); font-size: 0.62rem; font-weight: 800; padding: 3px 7px;
+      border-radius: 99px; flex-shrink: 0;
+    }
+    .job-badge.ok { background: var(--emerald-dim); color: var(--emerald); }
+    .job-badge.run { background: var(--gold-dim); color: var(--gold); }
+    .job-badge.err { background: var(--rose-dim); color: var(--rose); }
+
+    .toast {
+      position: fixed; bottom: calc(16px + env(safe-area-inset-bottom)); left: 50%;
+      transform: translateX(-50%) translateY(90px); opacity: 0;
+      background: #10241b; color: #f0fdf4; border: 1px solid rgba(52, 211, 153, 0.45);
+      border-radius: 99px; padding: 9px 16px; font-family: var(--mono); font-size: 0.72rem;
+      font-weight: 700; z-index: 60; transition: all 0.2s ease; max-width: 92vw; text-align: center;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+    }
+    .toast.show { transform: translateX(-50%) translateY(0); opacity: 1; }
+    .toast.err { background: #4c0519; border-color: #fb7185; }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <img src="/favicon.svg" alt="">
+        <div class="brand-copy">
+          <div class="brand-title">MOBILE QUICK-SNAP</div>
+          <div class="brand-sub">
+            <span class="dot" id="snapStatusDot"></span>
+            <span id="snapVaultLabel">Connecting to library...</span>
+          </div>
+        </div>
+      </div>
+      <div class="top-acts">
+        <button type="button" class="btn btn-sm" id="btnSnapTheme" title="Toggle Parchment / Obsidian">&#9790;</button>
+        <a href="/" class="btn btn-sm">LIBRARY &#8599;</a>
+      </div>
+    </header>
+
+    <div class="pin-banner" id="pinBanner">
+      <span style="font-family:var(--mono);font-size:0.70rem;font-weight:800;color:var(--gold);">PIN REQUIRED:</span>
+      <input type="password" id="snapPinInput" placeholder="Enter Quick-Snap PIN" autocomplete="off">
+      <button type="button" class="btn btn-primary btn-sm" id="btnSavePin">UNLOCK</button>
+    </div>
+
+    <section class="card opts-grid">
+      <div class="shelf-row">
+        <input type="text" id="snapGroupInput" maxlength="80" placeholder="Optional Shelf / Group tag (e.g. Greenhouse Reference)">
+      </div>
+      <div class="toggle-pills">
+        <label class="pill-toggle active" id="lblAutoAlign">
+          <input type="checkbox" id="snapAutoAlign" checked>
+          <span>&#8862; Auto-Trim &amp; Square: ON</span>
+        </label>
+        <label class="pill-toggle rapid" id="lblRapidMode" title="When ON, every snap uploads immediately as 1 book without tapping Send">
+          <input type="checkbox" id="snapRapidMode">
+          <span>&#9889; 1-Shot Rapid: OFF</span>
+        </label>
+      </div>
+    </section>
+
+    <section class="card cam-card">
+      <div class="viewfinder" id="viewfinderBox">
+        <video id="snapVideo" autoplay playsinline muted></video>
+        <div class="cam-placeholder" id="camPlaceholder">
+          <div style="font-size:2rem;">&#128247;</div>
+          <div style="font-weight:700;font-size:0.95rem;">Tap to Start Guided Book Camera</div>
+          <div style="font-size:0.76rem;opacity:0.82;max-width:290px;">
+            Snap front cover + back ISBN, or pick batches straight from your Camera Roll &mdash; no Google Photos album needed.
+          </div>
+          <button type="button" class="btn btn-primary" id="btnStartCam">&#128247; START LIVE CAMERA</button>
+        </div>
+        <div class="cam-overlay" id="camOverlay" style="display:none;">
+          <div class="cam-guide">
+            <span class="corner tl"></span>
+            <span class="corner tr"></span>
+            <span class="corner br"></span>
+            <span class="corner bl"></span>
+          </div>
+        </div>
+        <div class="cam-hud-top" id="camHudTop" style="display:none;">
+          <button type="button" class="cam-chip" id="btnSnapTorch" style="display:none;">&#128294; LIGHT</button>
+          <div style="display:flex;gap:6px;margin-left:auto;">
+            <button type="button" class="cam-chip" id="btnSnapFlip">&#8644; FLIP</button>
+            <button type="button" class="cam-chip" id="btnStopCam">&#10005;</button>
+          </div>
+        </div>
+        <button type="button" class="isbn-detect-pill" id="isbnDetectPill"></button>
+        <div class="cam-caption" id="camCaption" style="display:none;">Center book upright inside guides &mdash; auto-trims background</div>
+        <div class="cam-flash" id="snapFlash"></div>
+      </div>
+
+      <div class="shutter-row">
+        <button type="button" class="btn btn-gold shutter-btn" id="btnSnapShot">&#128248; SNAP PHOTO</button>
+        <button type="button" class="btn btn-primary shutter-btn" id="btnQueueStagedBook" disabled>&#10003; SEND BOOK &amp; NEXT &rarr;</button>
+      </div>
+
+      <div class="staged-wrap">
+        <div class="staged-hdr">
+          <span id="stagedLabel">CURRENT BOOK SHOTS (0)</span>
+          <button type="button" class="btn btn-sm" id="btnClearStaged" style="display:none;padding:3px 7px;">CLEAR</button>
+        </div>
+        <div class="staged-strip" id="stagedStrip">
+          <span class="staged-empty">Snap 1+ angles (front cover, back ISBN, spine), then tap <strong>SEND BOOK &amp; NEXT</strong> &mdash; or turn on <strong>1-Shot Rapid</strong>.</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="picker-grid">
+        <button type="button" class="btn picker-btn" id="btnNativeCam">
+          <span>&#128247; OS CAMERA</span>
+          <small>Full-res phone lens</small>
+        </button>
+        <button type="button" class="btn btn-gold picker-btn" id="btnRollBatch">
+          <span>&#128444; PHOTO ROLL BATCH</span>
+          <small>Pick 1&ndash;40 phone photos</small>
+        </button>
+        <input type="file" id="nativeCamInput" accept="image/*" capture="environment" style="display:none;">
+        <input type="file" id="rollBatchInput" accept="image/*" multiple style="display:none;">
+      </div>
+      <div class="batch-mode-row">
+        <span style="font-family:var(--mono);font-size:0.68rem;font-weight:700;">BATCH GROUPING:</span>
+        <select id="rollGroupMode" aria-label="Photo Roll Batch Grouping">
+          <option value="auto">AI Auto-Split Multi-Book Session</option>
+          <option value="one_per_photo">1 Photo = 1 Separate Book</option>
+          <option value="single_book">All Selected Photos = 1 Single Book</option>
+        </select>
+      </div>
+    </section>
+
+    <section class="card">
+      <details class="isbn-box" id="isbnDetails">
+        <summary>
+          <span>&#128218; QUICK ISBN / TITLE ADD (NO PHOTO NEEDED)</span>
+          <span>&#9662;</span>
+        </summary>
+        <form class="isbn-form" id="snapIsbnForm">
+          <input type="text" id="snapIsbnInput" placeholder="978... ISBN or exact book title" autocomplete="off">
+          <button type="submit" class="btn btn-primary" id="btnSnapIsbnAdd">ADD</button>
+        </form>
+      </details>
+    </section>
+
+    <section class="card">
+      <div class="queue-hdr">
+        <span id="queueTitle">UPLOAD QUEUE &amp; CATALOGED (0)</span>
+        <span id="queueSub" style="color:var(--emerald);">READY</span>
+      </div>
+      <div class="queue-list" id="queueList">
+        <div style="font-size:0.78rem;color:var(--muted);">
+          Books you snap or pick from your Camera Roll will upload in the background, auto-trim background clutter, square-align covers, and appear here immediately.
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <div class="toast" id="snapToast"></div>
+
+  <script>
+    const QS = new URLSearchParams(window.location.search);
+    const SNAP_SID = (QS.get('sid') || '').trim();
+    const SNAP_STATE = {
+      theme: localStorage.getItem('pbc_theme_v2') || 'parchment',
+      pin: sessionStorage.getItem('pbc_snap_pin') || '',
+      pinRequired: false,
+      collectionName: 'my-books',
+      totalBooks: 0,
+      staged: [],
+      jobs: [],
+      workerRunning: false,
+      stream: null,
+      facing: 'environment',
+      torchOn: false,
+      lastDetectedIsbn: '',
+      barcodeTimer: null,
+    };
+
+    function esc(s) {
+      return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    }
+
+    function showToast(msg, kind = 'ok') {
+      const el = document.getElementById('snapToast');
+      el.textContent = msg;
+      el.className = 'toast show ' + kind;
+      clearTimeout(el._t);
+      el._t = setTimeout(() => el.classList.remove('show'), 3200);
+    }
+
+    function applyTheme() {
+      document.documentElement.setAttribute('data-theme', SNAP_STATE.theme);
+      const m = document.getElementById('metaThemeColor');
+      if (m) m.setAttribute('content', SNAP_STATE.theme === 'dark' ? '#08120e' : '#f4efe4');
+      document.getElementById('btnSnapTheme').innerHTML = SNAP_STATE.theme === 'dark' ? '&#9788;' : '&#9790;';
+    }
+
+    function updateVaultLabel() {
+      const busy = SNAP_STATE.jobs.filter(j => j.status === 'queued' || j.status === 'uploading').length;
+      const dot = document.getElementById('snapStatusDot');
+      dot.classList.toggle('busy', busy > 0);
+      const paired = SNAP_SID ? ' • Paired' : '';
+      document.getElementById('snapVaultLabel').textContent =
+        `${SNAP_STATE.collectionName} • ${SNAP_STATE.totalBooks} vols${paired}`;
+      document.getElementById('queueSub').textContent =
+        busy > 0 ? `PROCESSING ${busy}...` : 'READY';
+    }
+
+    function detectPhoneLabel() {
+      const ua = navigator.userAgent || '';
+      if (/iPhone/i.test(ua)) return 'iPhone';
+      if (/iPad/i.test(ua)) return 'iPad';
+      if (/Android/i.test(ua)) return 'Android Phone';
+      return 'Mobile / Browser Scanner';
+    }
+
+    async function sendHeartbeat() {
+      if (!SNAP_SID) return;
+      const busy = SNAP_STATE.jobs.filter(j => j.status === 'queued' || j.status === 'uploading').length;
+      try {
+        await fetch('/api/snap/heartbeat', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            sid: SNAP_SID,
+            uploading_count: busy,
+            custom_group: document.getElementById('snapGroupInput').value.trim(),
+            phone_label: detectPhoneLabel(),
+            pin: SNAP_STATE.pin,
+          }),
+        });
+      } catch (_) {}
+    }
+
+    async function loadSnapInfo() {
+      try {
+        const resp = await fetch('/api/snap/info', { cache: 'no-store' });
+        const d = await resp.json();
+        if (d.ok) {
+          SNAP_STATE.collectionName = d.collection_name || 'my-books';
+          SNAP_STATE.totalBooks = d.total_books || 0;
+          SNAP_STATE.pinRequired = !!d.pin_required;
+          if (SNAP_STATE.pinRequired && !SNAP_STATE.pin) {
+            document.getElementById('pinBanner').classList.add('show');
+          }
+          updateVaultLabel();
+        }
+      } catch (_) {
+        document.getElementById('snapVaultLabel').textContent = 'Offline / Retry';
+      }
+      sendHeartbeat();
+    }
+
+    async function fileToJpegDataUrl(file) {
+      return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onerror = reject;
+        reader.onload = () => {
+          const img = new Image();
+          img.onerror = () => resolve(reader.result);
+          img.onload = () => {
+            const maxDim = 1600;
+            let w = img.width, h = img.height;
+            if (w > maxDim || h > maxDim) {
+              const s = maxDim / Math.max(w, h);
+              w = Math.round(w * s);
+              h = Math.round(h * s);
+            }
+            const c = document.createElement('canvas');
+            c.width = w; c.height = h;
+            c.getContext('2d').drawImage(img, 0, 0, w, h);
+            resolve(c.toDataURL('image/jpeg', 0.88));
+          };
+          img.src = reader.result;
+        };
+        reader.readAsDataURL(file);
+      });
+    }
+
+    function renderStaged() {
+      const strip = document.getElementById('stagedStrip');
+      const count = SNAP_STATE.staged.length;
+      document.getElementById('stagedLabel').textContent = `CURRENT BOOK SHOTS (${count})`;
+      document.getElementById('btnClearStaged').style.display = count ? 'inline-flex' : 'none';
+      document.getElementById('btnQueueStagedBook').disabled = count === 0;
+      if (!count) {
+        strip.innerHTML = `<span class="staged-empty">Snap 1+ angles (front cover, back ISBN, spine), then tap <strong>SEND BOOK &amp; NEXT</strong> &mdash; or turn on <strong>1-Shot Rapid</strong>.</span>`;
+        return;
+      }
+      strip.innerHTML = SNAP_STATE.staged.map((s, i) => `
+        <div class="shot-chip">
+          <img src="${s.data_url}" alt="Shot ${i + 1}">
+          <button type="button" onclick="removeStaged(${i})" title="Remove">&times;</button>
+          <span>#${i + 1}</span>
+        </div>
+      `).join('');
+    }
+
+    window.removeStaged = function(idx) {
+      SNAP_STATE.staged.splice(idx, 1);
+      renderStaged();
+    };
+
+    function addShotToStageOrRapid(shot) {
+      const isRapid = document.getElementById('snapRapidMode').checked;
+      if (isRapid) {
+        enqueuePhotoJob([shot], 'single_book');
+        showToast('Queued 1-shot book in background — keep snapping!', 'ok');
+      } else {
+        SNAP_STATE.staged.push(shot);
+        renderStaged();
+        showToast(`Shot #${SNAP_STATE.staged.length} staged — snap back ISBN or tap SEND BOOK`, 'ok');
+      }
+    }
+
+    function enqueuePhotoJob(images, groupMode) {
+      const job = {
+        id: 'job_' + Date.now() + '_' + Math.random().toString(16).slice(2, 6),
+        kind: 'photos',
+        images,
+        preview: images[0]?.data_url || '',
+        group_mode: groupMode,
+        custom_group: document.getElementById('snapGroupInput').value.trim(),
+        auto_align: document.getElementById('snapAutoAlign').checked,
+        status: 'queued',
+        error: '',
+        created: [],
+      };
+      SNAP_STATE.jobs.unshift(job);
+      renderJobs();
+      pumpQueue();
+    }
+
+    function enqueueIsbnJob(query) {
+      const job = {
+        id: 'job_' + Date.now() + '_' + Math.random().toString(16).slice(2, 6),
+        kind: 'isbn',
+        query,
+        preview: '',
+        custom_group: document.getElementById('snapGroupInput').value.trim(),
+        status: 'queued',
+        error: '',
+        created: [],
+      };
+      SNAP_STATE.jobs.unshift(job);
+      renderJobs();
+      pumpQueue();
+    }
+
+    window.retryJob = function(jobId) {
+      const j = SNAP_STATE.jobs.find(x => x.id === jobId);
+      if (!j) return;
+      j.status = 'queued';
+      j.error = '';
+      renderJobs();
+      pumpQueue();
+    };
+
+    async function pumpQueue() {
+      if (SNAP_STATE.workerRunning) return;
+      SNAP_STATE.workerRunning = true;
+      updateVaultLabel();
+      sendHeartbeat();
+      try {
+        while (true) {
+          const next = [...SNAP_STATE.jobs].reverse().find(j => j.status === 'queued');
+          if (!next) break;
+          next.status = 'uploading';
+          renderJobs();
+          updateVaultLabel();
+          sendHeartbeat();
+          try {
+            if (next.kind === 'isbn') {
+              const r = await fetch('/api/books/isbn', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  query: next.query,
+                  custom_group: next.custom_group,
+                  source_type: 'mobile_snap',
+                  snap_session_id: SNAP_SID,
+                  pin: SNAP_STATE.pin,
+                  compact: true,
+                }),
+              });
+              const d = await r.json();
+              if (!r.ok || !d.ok) throw new Error(d.error || `HTTP ${r.status}`);
+              next.created = [d.created];
+            } else {
+              const r = await fetch('/api/books/upload', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  images: next.images,
+                  group_mode: next.group_mode,
+                  custom_group: next.custom_group,
+                  auto_align: next.auto_align,
+                  source_type: 'mobile_snap',
+                  snap_session_id: SNAP_SID,
+                  pin: SNAP_STATE.pin,
+                  compact: true,
+                }),
+              });
+              const d = await r.json();
+              if (!r.ok || !d.ok) throw new Error(d.error || `HTTP ${r.status}`);
+              next.created = d.created || [];
+              // Free large base64 payload from RAM once persisted on server
+              next.images = [];
+            }
+            next.status = 'done';
+            SNAP_STATE.totalBooks += next.created.length;
+            if (navigator.vibrate) navigator.vibrate([16, 40, 16]);
+          } catch (err) {
+            next.status = 'error';
+            next.error = err.message || 'Upload failed';
+            if (String(next.error).toLowerCase().includes('pin')) {
+              document.getElementById('pinBanner').classList.add('show');
+            }
+          }
+          renderJobs();
+          updateVaultLabel();
+          sendHeartbeat();
+        }
+      } finally {
+        SNAP_STATE.workerRunning = false;
+        updateVaultLabel();
+        sendHeartbeat();
+      }
+    }
+
+    function renderJobs() {
+      const list = document.getElementById('queueList');
+      const totalDone = SNAP_STATE.jobs.reduce((acc, j) => acc + (j.created ? j.created.length : 0), 0);
+      document.getElementById('queueTitle').textContent = `UPLOAD QUEUE & CATALOGED (${totalDone})`;
+      if (!SNAP_STATE.jobs.length) {
+        list.innerHTML = `<div style="font-size:0.78rem;color:var(--muted);">Books you snap or pick from your Camera Roll will upload in the background, auto-trim background clutter, square-align covers, and appear here immediately.</div>`;
+        return;
+      }
+      const cards = [];
+      for (const j of SNAP_STATE.jobs) {
+        if (j.status === 'done' && j.created.length) {
+          for (const b of j.created) {
+            const thumb = b.thumb_url || j.preview;
+            const authors = Array.isArray(b.authors) && b.authors.length ? b.authors.slice(0, 2).join(', ') : '';
+            const bits = [authors, b.primary_specialty, b.isbn_13 ? `ISBN ${b.isbn_13}` : ''].filter(Boolean).join(' • ');
+            cards.push(`
+              <div class="job-item">
+                ${thumb ? `<img class="job-thumb" src="${esc(thumb)}" alt="">` : `<div class="job-thumb" style="display:flex;align-items:center;justify-content:center;">&#128218;</div>`}
+                <div class="job-body">
+                  <div class="job-title">${esc(b.title || 'Cataloged Volume')}</div>
+                  <div class="job-meta">${esc(bits || 'Saved & aligned')}</div>
+                </div>
+                <span class="job-badge ok">SAVED</span>
+              </div>
+            `);
+          }
+        } else {
+          const badge = j.status === 'error'
+            ? `<button type="button" class="btn btn-rose btn-sm" onclick="retryJob('${j.id}')">RETRY</button>`
+            : `<span class="job-badge run">${j.status === 'uploading' ? 'SCANNING' : 'QUEUED'}</span>`;
+          const title = j.kind === 'isbn'
+            ? `ISBN Lookup: ${j.query}`
+            : `Book Batch (${j.images.length || 1} photo${(j.images.length || 1) === 1 ? '' : 's'})`;
+          const sub = j.status === 'error'
+            ? `Error: ${j.error}`
+            : (j.status === 'uploading' ? 'Trimming background, squaring cover & extracting ISBN...' : 'Waiting in background queue...');
+          cards.push(`
+            <div class="job-item">
+              ${j.preview ? `<img class="job-thumb" src="${j.preview}" alt="">` : `<div class="job-thumb" style="display:flex;align-items:center;justify-content:center;">&#128247;</div>`}
+              <div class="job-body">
+                <div class="job-title">${esc(title)}</div>
+                <div class="job-meta">${esc(sub)}</div>
+              </div>
+              ${badge}
+            </div>
+          `);
+        }
+      }
+      list.innerHTML = cards.join('');
+    }
+
+    /* Live Guided Camera + Optional Torch + Live EAN-13 BarcodeDetector */
+    function stopCamera() {
+      if (SNAP_STATE.barcodeTimer) {
+        clearInterval(SNAP_STATE.barcodeTimer);
+        SNAP_STATE.barcodeTimer = null;
+      }
+      if (SNAP_STATE.stream) {
+        try { SNAP_STATE.stream.getTracks().forEach(t => t.stop()); } catch (_) {}
+        SNAP_STATE.stream = null;
+      }
+      SNAP_STATE.torchOn = false;
+      document.getElementById('snapVideo').srcObject = null;
+      document.getElementById('camPlaceholder').classList.remove('hidden');
+      document.getElementById('camOverlay').style.display = 'none';
+      document.getElementById('camHudTop').style.display = 'none';
+      document.getElementById('camCaption').style.display = 'none';
+      document.getElementById('isbnDetectPill').classList.remove('show');
+    }
+
+    function startBarcodeScannerLoop() {
+      if (!('BarcodeDetector' in window)) return;
+      let detector = null;
+      try { detector = new BarcodeDetector({ formats: ['ean_13'] }); } catch (_) { return; }
+      const vid = document.getElementById('snapVideo');
+      const pill = document.getElementById('isbnDetectPill');
+      SNAP_STATE.barcodeTimer = setInterval(async () => {
+        if (!SNAP_STATE.stream || !vid.videoWidth || vid.readyState < 2) return;
+        try {
+          const codes = await detector.detect(vid);
+          const hit = (codes || []).find(c => /^(978|979)\d{10}$/.test(String(c.rawValue || '')));
+          if (hit && hit.rawValue !== SNAP_STATE.lastDetectedIsbn) {
+            SNAP_STATE.lastDetectedIsbn = hit.rawValue;
+            pill.textContent = `+ INSTANT ADD ISBN ${hit.rawValue}`;
+            pill.dataset.isbn = hit.rawValue;
+            pill.classList.add('show');
+          }
+        } catch (_) {}
+      }, 900);
+    }
+
+    async function startCamera() {
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        document.getElementById('nativeCamInput').click();
+        return;
+      }
+      stopCamera();
+      try {
+        SNAP_STATE.stream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            facingMode: { ideal: SNAP_STATE.facing },
+            width: { ideal: 1920 },
+            height: { ideal: 1440 },
+          },
+          audio: false,
+        });
+        const vid = document.getElementById('snapVideo');
+        vid.srcObject = SNAP_STATE.stream;
+        await vid.play();
+        document.getElementById('camPlaceholder').classList.add('hidden');
+        document.getElementById('camOverlay').style.display = 'flex';
+        document.getElementById('camHudTop').style.display = 'flex';
+        document.getElementById('camCaption').style.display = 'block';
+
+        const track = SNAP_STATE.stream.getVideoTracks()[0];
+        const caps = track && typeof track.getCapabilities === 'function' ? track.getCapabilities() : {};
+        document.getElementById('btnSnapTorch').style.display = caps.torch ? 'inline-flex' : 'none';
+        startBarcodeScannerLoop();
+      } catch (_) {
+        showToast('Live camera blocked — opening native phone camera', 'ok');
+        document.getElementById('nativeCamInput').click();
+      }
+    }
+
+    function snapFromLiveCamera() {
+      const vid = document.getElementById('snapVideo');
+      if (!SNAP_STATE.stream || !vid.videoWidth || !vid.videoHeight) {
+        startCamera();
+        return;
+      }
+      const maxDim = 1600;
+      let w = vid.videoWidth, h = vid.videoHeight;
+      if (w > maxDim || h > maxDim) {
+        const s = maxDim / Math.max(w, h);
+        w = Math.round(w * s);
+        h = Math.round(h * s);
+      }
+      const c = document.createElement('canvas');
+      c.width = w; c.height = h;
+      c.getContext('2d').drawImage(vid, 0, 0, w, h);
+      const dataUrl = c.toDataURL('image/jpeg', 0.90);
+      const flash = document.getElementById('snapFlash');
+      flash.classList.add('active');
+      setTimeout(() => flash.classList.remove('active'), 110);
+      if (navigator.vibrate) navigator.vibrate(18);
+      addShotToStageOrRapid({ filename: `snap_${Date.now()}.jpg`, data_url: dataUrl });
+    }
+
+    /* Bind UI */
+    document.getElementById('btnSnapTheme').addEventListener('click', () => {
+      SNAP_STATE.theme = SNAP_STATE.theme === 'dark' ? 'parchment' : 'dark';
+      localStorage.setItem('pbc_theme_v2', SNAP_STATE.theme);
+      applyTheme();
+    });
+
+    const grpEl = document.getElementById('snapGroupInput');
+    grpEl.value = (QS.get('group') || localStorage.getItem('pbc_snap_group') || '').trim();
+    grpEl.addEventListener('change', () => {
+      localStorage.setItem('pbc_snap_group', grpEl.value.trim());
+      sendHeartbeat();
+    });
+
+    const autoEl = document.getElementById('snapAutoAlign');
+    autoEl.addEventListener('change', () => {
+      const lbl = document.getElementById('lblAutoAlign');
+      lbl.classList.toggle('active', autoEl.checked);
+      lbl.querySelector('span').innerHTML = `&#8862; Auto-Trim &amp; Square: ${autoEl.checked ? 'ON' : 'OFF'}`;
+    });
+
+    const rapidEl = document.getElementById('snapRapidMode');
+    rapidEl.addEventListener('change', () => {
+      const lbl = document.getElementById('lblRapidMode');
+      lbl.classList.toggle('active', rapidEl.checked);
+      lbl.querySelector('span').innerHTML = `&#9889; 1-Shot Rapid: ${rapidEl.checked ? 'ON' : 'OFF'}`;
+      if (rapidEl.checked) showToast('1-Shot Rapid ON: every snap uploads immediately!', 'ok');
+    });
+
+    document.getElementById('btnSavePin').addEventListener('click', () => {
+      SNAP_STATE.pin = document.getElementById('snapPinInput').value.trim();
+      sessionStorage.setItem('pbc_snap_pin', SNAP_STATE.pin);
+      document.getElementById('pinBanner').classList.remove('show');
+      sendHeartbeat();
+      showToast('Quick-Snap PIN saved for this session', 'ok');
+    });
+
+    document.getElementById('btnStartCam').addEventListener('click', startCamera);
+    document.getElementById('btnStopCam').addEventListener('click', stopCamera);
+    document.getElementById('btnSnapShot').addEventListener('click', snapFromLiveCamera);
+    document.getElementById('btnSnapFlip').addEventListener('click', () => {
+      SNAP_STATE.facing = SNAP_STATE.facing === 'environment' ? 'user' : 'environment';
+      startCamera();
+    });
+    document.getElementById('btnSnapTorch').addEventListener('click', async () => {
+      const track = SNAP_STATE.stream?.getVideoTracks?.()[0];
+      if (!track) return;
+      SNAP_STATE.torchOn = !SNAP_STATE.torchOn;
+      try {
+        await track.applyConstraints({ advanced: [{ torch: SNAP_STATE.torchOn }] });
+        document.getElementById('btnSnapTorch').textContent = SNAP_STATE.torchOn ? '🔦 LIGHT ON' : '🔦 LIGHT';
+      } catch (_) {}
+    });
+
+    document.getElementById('isbnDetectPill').addEventListener('click', (e) => {
+      const isbn = e.currentTarget.dataset.isbn;
+      if (!isbn) return;
+      e.currentTarget.classList.remove('show');
+      enqueueIsbnJob(isbn);
+      showToast(`Cataloging detected ISBN ${isbn}...`, 'ok');
+    });
+
+    document.getElementById('btnQueueStagedBook').addEventListener('click', () => {
+      if (!SNAP_STATE.staged.length) return;
+      const batch = SNAP_STATE.staged.slice();
+      SNAP_STATE.staged = [];
+      renderStaged();
+      enqueuePhotoJob(batch, 'single_book');
+      showToast('Book sent to background queue — ready for next book!', 'ok');
+    });
+    document.getElementById('btnClearStaged').addEventListener('click', () => {
+      SNAP_STATE.staged = [];
+      renderStaged();
+    });
+
+    document.getElementById('btnNativeCam').addEventListener('click', () => document.getElementById('nativeCamInput').click());
+    document.getElementById('nativeCamInput').addEventListener('change', async (e) => {
+      const files = Array.from(e.target.files || []);
+      e.target.value = '';
+      for (const f of files) {
+        const dataUrl = await fileToJpegDataUrl(f);
+        addShotToStageOrRapid({ filename: f.name, data_url: dataUrl });
+      }
+    });
+
+    document.getElementById('btnRollBatch').addEventListener('click', () => document.getElementById('rollBatchInput').click());
+    document.getElementById('rollBatchInput').addEventListener('change', async (e) => {
+      const files = Array.from(e.target.files || []).slice(0, 40);
+      e.target.value = '';
+      if (!files.length) return;
+      const mode = document.getElementById('rollGroupMode').value;
+      showToast(`Preparing ${files.length} photo(s) from Camera Roll...`, 'ok');
+      const encoded = [];
+      for (const f of files) {
+        const dataUrl = await fileToJpegDataUrl(f);
+        encoded.push({ filename: f.name, data_url: dataUrl });
+      }
+      if (mode === 'single_book') {
+        enqueuePhotoJob(encoded.slice(0, 20), 'single_book');
+      } else if (mode === 'one_per_photo') {
+        for (const item of encoded) enqueuePhotoJob([item], 'single_book');
+      } else {
+        // Chunk in batches of 4 so large Camera Roll drops never time out proxy limits
+        for (let i = 0; i < encoded.length; i += 4) {
+          enqueuePhotoJob(encoded.slice(i, i + 4), 'auto');
+        }
+      }
+      showToast(`Queued ${files.length} photo(s) for background cataloging!`, 'ok');
+    });
+
+    document.getElementById('snapIsbnForm').addEventListener('submit', (e) => {
+      e.preventDefault();
+      const inp = document.getElementById('snapIsbnInput');
+      const q = inp.value.trim();
+      if (!q) return;
+      inp.value = '';
+      enqueueIsbnJob(q);
+      showToast(`Queued ISBN lookup for "${q}"`, 'ok');
+    });
+
+    window.addEventListener('pagehide', stopCamera);
+    applyTheme();
+    renderStaged();
+    renderJobs();
+    loadSnapInfo();
+    if (SNAP_SID) setInterval(sendHeartbeat, 15000);
+  </script>
+</body>
+</html>

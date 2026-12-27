@@ -548,6 +548,35 @@
     }
     .align-toggle-row label { display: flex; align-items: center; gap: 8px; cursor: pointer; font-weight: 600; }
 
+    /* Mobile QR Quick-Snap Companion Modal */
+    .qr-modal-grid { display: grid; grid-template-columns: 240px 1fr; gap: 18px; align-items: start; }
+    @media (max-width: 660px) { .qr-modal-grid { grid-template-columns: 1fr; } }
+    .qr-frame {
+      background: #ffffff; border: 2px solid var(--emerald); border-radius: 12px;
+      padding: 12px; display: flex; flex-direction: column; align-items: center; gap: 8px;
+      box-shadow: var(--shadow);
+    }
+    .qr-frame svg { width: 210px; height: 210px; display: block; border-radius: 4px; }
+    .qr-url-row { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
+    .qr-url-row input { flex: 1; min-width: 170px; font-family: var(--font-mono); font-size: 0.72rem; }
+    .qr-status-bar {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+      padding: 8px 11px; border-radius: 8px; border: 1px solid var(--border); background: var(--panel-soft);
+      font-family: var(--font-mono); font-size: 0.72rem; margin-bottom: 10px;
+    }
+    .qr-session-list {
+      display: flex; flex-direction: column; gap: 7px; max-height: 210px; overflow-y: auto; margin-top: 8px;
+    }
+    .qr-book-row {
+      display: flex; align-items: center; gap: 10px; padding: 7px 9px;
+      border-radius: 8px; border: 1px solid var(--border); background: var(--panel-soft); cursor: pointer;
+    }
+    .qr-book-row:hover { border-color: var(--emerald); }
+    .qr-book-row img {
+      width: 36px; height: 48px; object-fit: contain; background: var(--panel);
+      border-radius: 4px; border: 1px solid var(--border); flex-shrink: 0; padding: 2px;
+    }
+
     .snap-item {
       border: 1px solid var(--border); border-radius: 9px; background: var(--panel-soft);
       padding: 12px 14px; margin-bottom: 10px;
@@ -672,6 +701,7 @@
         <span id="albumPill" class="pill">ALBUM: MY-BOOKS</span>
         <button class="btn btn-sm" id="btnAlbumSettings" title="Configure Google Photos shared album link">&#9881; ALBUM</button>
         <button class="btn btn-primary btn-sm" id="btnSyncNow" title="Poll Google Photos shared album immediately">&#8635; SYNC</button>
+        <button class="btn btn-gold btn-sm" id="btnPhoneSnap" title="Scan QR code to capture or batch-upload books directly from your phone (no Google Photos needed)">&#128241; PHONE SNAP</button>
         <button class="btn btn-primary" id="btnAddBooks">+ ADD / UPLOAD</button>
         <button class="btn btn-gold" id="btnSnapshots">SNAPSHOTS (<span id="snapCount">0</span>)</button>
         <button class="btn btn-sm" id="btnChangelog" title="View Site Change Log & Recent Updates">SITE LOG</button>
@@ -696,6 +726,10 @@
       </div>
       <div class="album-help">
         In Google Photos, open your shared book album &rarr; click <strong>Share &rarr; Create link</strong> &rarr; paste the <code>https://photos.app.goo.gl/...</code> URL above. Once connected, new book cover/ISBN photos dropped into your album are archived locally, segmented by physical book, scanned via Gemini Vision + Open Library/Google Books, grouped, and snapshotted automatically every 90s.
+        <div style="margin-top:8px;">
+          <strong>Prefer skipping Google Photos?</strong>
+          <button type="button" class="btn btn-gold btn-sm" style="margin-left:6px;" onclick="openPhoneSnapModal()">&#128241; LAUNCH MOBILE QR QUICK-SNAP (/SNAP)</button>
+        </div>
       </div>
       <div id="albumLogs" class="log-strip"></div>
     </section>
@@ -766,6 +800,7 @@
       </div>
       <div class="lens-bar" style="margin-bottom:14px;">
         <button class="lens-btn active" id="tabUploadPhoto" onclick="switchAddTab('photo')">&#128247; Upload / Camera Photos</button>
+        <button class="lens-btn" id="tabPhoneSnap" onclick="closeModal('addModal'); openPhoneSnapModal();">&#128241; Phone QR Quick-Snap</button>
         <button class="lens-btn" id="tabLookupIsbn" onclick="switchAddTab('isbn')">&#128218; ISBN / Title Quick-Add</button>
       </div>
       <div id="addPhotoPane">
@@ -938,6 +973,49 @@
     </div>
   </div>
 
+  <!-- Mobile QR Quick-Snap Companion Modal -->
+  <div class="modal-backdrop" id="qrSnapModal">
+    <div class="modal">
+      <div class="modal-hdr">
+        <h2>&#128241; MOBILE QR QUICK-SNAP &mdash; DIRECT PHONE UPLOADER</h2>
+        <button class="btn btn-sm" onclick="closeModal('qrSnapModal')">CLOSE &#10005;</button>
+      </div>
+      <p style="font-size:0.82rem;color:var(--text-soft);margin-bottom:14px;">
+        Skip Google Photos albums completely: scan this QR code with your phone camera (or open the link directly) to launch the fullscreen <strong>Mobile Quick-Snap</strong> book scanner &amp; Camera Roll batch uploader. Every snapped cover is automatically trimmed, squared, centered, and synced live to this screen.
+      </p>
+      <div class="qr-modal-grid">
+        <div class="qr-frame">
+          <div id="qrSvgBox" style="min-width:210px;min-height:210px;display:flex;align-items:center;justify-content:center;font-family:var(--font-mono);font-size:0.72rem;color:#43554b;">Generating QR...</div>
+          <span class="mono" style="font-size:0.64rem;color:#0f7a53;font-weight:700;">POINT PHONE CAMERA HERE</span>
+        </div>
+        <div>
+          <div class="qr-status-bar">
+            <span id="qrPhoneStatus">&#9203; Waiting for phone scan...</span>
+            <span id="qrSessionCount" style="color:var(--emerald);font-weight:700;">0 SNAPPED</span>
+          </div>
+          <div>
+            <label class="field-lbl" for="qrGroupInput">Optional Shelf / Group Tag for Phone Captures</label>
+            <input type="text" id="qrGroupInput" style="width:100%;" maxlength="80" placeholder="e.g. Greenhouse Reference Shelf (updates QR live)">
+          </div>
+          <div class="qr-url-row">
+            <input type="text" id="qrSnapUrlInput" readonly aria-label="Mobile Quick-Snap URL">
+            <button type="button" class="btn btn-sm" id="btnCopySnapUrl">&#128203; COPY LINK</button>
+            <a class="btn btn-primary btn-sm" id="btnOpenSnapLink" href="/snap" target="_blank" rel="noopener">OPEN /SNAP &#8599;</a>
+          </div>
+          <div style="font-size:0.73rem;color:var(--muted);margin-top:8px;">
+            Tip: On iPhone Safari or Android Chrome, tap <strong>Share &rarr; Add to Home Screen</strong> on <code>/snap</code> for a 1-tap rapid book scanner icon anytime.
+          </div>
+          <div style="margin-top:12px;">
+            <span class="field-lbl">LIVE INCOMING CAPTURES (THIS SESSION)</span>
+            <div id="qrSessionBooks" class="qr-session-list">
+              <div style="font-size:0.76rem;color:var(--muted);">Books captured on your phone will appear right here and auto-refresh the library behind this window.</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- Full-Screen Photo Lightbox -->
   <div class="lightbox" id="lightbox" onclick="this.classList.remove('open')">
     <img id="lightboxImg" src="" alt="Book photograph">
@@ -1029,6 +1107,7 @@
     function openModal(id) { document.getElementById(id).classList.add('open'); renderFeedbackWidget(); }
     function closeModal(id) {
       if (id === 'addModal' && typeof stopBookCamera === 'function') stopBookCamera();
+      if (id === 'qrSnapModal' && typeof stopQrSnapPolling === 'function') stopQrSnapPolling();
       document.getElementById(id).classList.remove('open');
       renderFeedbackWidget();
     }
@@ -1298,7 +1377,8 @@
             </div>
             <div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap;">
               <button class="btn btn-primary" onclick="openModal('addModal')">+ UPLOAD BOOK PHOTOS / ISBN</button>
-              <button class="btn btn-gold" onclick="document.getElementById('albumBar').classList.remove('hidden');document.getElementById('albumUrlInput').focus();">&#9881; ${connected ? 'MANAGE ALBUM LINK' : 'CONNECT GOOGLE PHOTOS ALBUM'}</button>
+              <button class="btn btn-gold" onclick="openPhoneSnapModal()">&#128241; PHONE QR QUICK-SNAP</button>
+              <button class="btn" onclick="document.getElementById('albumBar').classList.remove('hidden');document.getElementById('albumUrlInput').focus();">&#9881; ${connected ? 'MANAGE ALBUM LINK' : 'CONNECT GOOGLE PHOTOS ALBUM'}</button>
             </div>
           </div>
         `;
@@ -2364,6 +2444,114 @@
       } finally {
         btn.disabled = false;
         btn.innerHTML = '&#8635; SYNC';
+      }
+    });
+
+    let QR_SNAP_POLL = null;
+    let QR_SNAP_LAST_COUNT = 0;
+    let QR_GROUP_DEBOUNCE = null;
+
+    function stopQrSnapPolling() {
+      if (QR_SNAP_POLL) {
+        clearInterval(QR_SNAP_POLL);
+        QR_SNAP_POLL = null;
+      }
+    }
+
+    function renderQrSnapSession(sess) {
+      if (!sess) return;
+      if (sess.sid) sessionStorage.setItem('pbc_snap_sid', sess.sid);
+      const box = document.getElementById('qrSvgBox');
+      if (box && sess.qr_svg && box.dataset.lastUrl !== sess.snap_url) {
+        box.innerHTML = sess.qr_svg;
+        box.dataset.lastUrl = sess.snap_url;
+      }
+      const urlIn = document.getElementById('qrSnapUrlInput');
+      if (urlIn) urlIn.value = sess.snap_url || '';
+      const openA = document.getElementById('btnOpenSnapLink');
+      if (openA) openA.href = sess.snap_url || '/snap';
+
+      const statusEl = document.getElementById('qrPhoneStatus');
+      if (statusEl) {
+        if (sess.uploading_count > 0) {
+          statusEl.innerHTML = `&#9203; <strong>${esc(sess.phone_label || 'Phone')}</strong> processing ${sess.uploading_count} capture(s)...`;
+        } else if (sess.phone_connected) {
+          statusEl.innerHTML = `&#128994; <strong>${esc(sess.phone_label || 'Phone')}</strong> connected &amp; ready`;
+        } else {
+          statusEl.innerHTML = '&#9203; Waiting for phone scan...';
+        }
+      }
+
+      const books = sess.books_created || [];
+      const cntEl = document.getElementById('qrSessionCount');
+      if (cntEl) cntEl.textContent = `${books.length} SNAPPED`;
+
+      const listEl = document.getElementById('qrSessionBooks');
+      if (listEl) {
+        if (!books.length) {
+          listEl.innerHTML = '<div style="font-size:0.76rem;color:var(--muted);">Books captured on your phone will appear right here and auto-refresh the library behind this window.</div>';
+        } else {
+          listEl.innerHTML = books.map(b => `
+            <div class="qr-book-row" onclick="closeModal('qrSnapModal'); openBookDetail('${esc(b.book_id)}');">
+              ${b.thumb_url ? `<img src="${esc(b.thumb_url)}" alt="">` : '<span style="width:36px;text-align:center;">&#128218;</span>'}
+              <div style="min-width:0;flex:1;">
+                <div style="font-weight:700;font-size:0.84rem;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(b.title || 'Cataloged Volume')}</div>
+                <div class="mono" style="font-size:0.65rem;color:var(--muted);">${esc([b.primary_specialty, b.isbn_13 ? 'ISBN ' + b.isbn_13 : ''].filter(Boolean).join(' • '))}</div>
+              </div>
+              <span class="pill ok" style="font-size:0.60rem;">VIEW</span>
+            </div>
+          `).join('');
+        }
+      }
+
+      if (books.length > QR_SNAP_LAST_COUNT) {
+        QR_SNAP_LAST_COUNT = books.length;
+        loadBootstrap();
+      }
+    }
+
+    async function refreshQrSnapSession(updateGroup = false) {
+      const sid = sessionStorage.getItem('pbc_snap_sid') || '';
+      const group = (document.getElementById('qrGroupInput')?.value || '').trim();
+      try {
+        const res = updateGroup
+          ? await api('/api/snap/session', { method: 'POST', body: JSON.stringify({ sid, custom_group: group }) })
+          : await api(`/api/snap/session?sid=${encodeURIComponent(sid)}${group ? '&group=' + encodeURIComponent(group) : ''}`);
+        if (res.session) renderQrSnapSession(res.session);
+      } catch (_) {}
+    }
+
+    async function openPhoneSnapModal() {
+      openModal('qrSnapModal');
+      const savedGroup = localStorage.getItem('pbc_snap_group') || '';
+      const gEl = document.getElementById('qrGroupInput');
+      if (gEl && !gEl.value && savedGroup) gEl.value = savedGroup;
+      await refreshQrSnapSession(true);
+      stopQrSnapPolling();
+      QR_SNAP_POLL = setInterval(() => {
+        if (document.getElementById('qrSnapModal')?.classList.contains('open')) {
+          refreshQrSnapSession(false);
+        } else {
+          stopQrSnapPolling();
+        }
+      }, 2500);
+    }
+
+    document.getElementById('btnPhoneSnap').addEventListener('click', openPhoneSnapModal);
+    document.getElementById('qrGroupInput')?.addEventListener('input', () => {
+      localStorage.setItem('pbc_snap_group', document.getElementById('qrGroupInput').value.trim());
+      clearTimeout(QR_GROUP_DEBOUNCE);
+      QR_GROUP_DEBOUNCE = setTimeout(() => refreshQrSnapSession(true), 350);
+    });
+    document.getElementById('btnCopySnapUrl')?.addEventListener('click', async () => {
+      const val = document.getElementById('qrSnapUrlInput')?.value || '';
+      if (!val) return;
+      try {
+        await navigator.clipboard.writeText(val);
+        showToast('Copied Mobile Quick-Snap link!', 'ok');
+      } catch (_) {
+        document.getElementById('qrSnapUrlInput')?.select();
+        showToast('Link selected — press Ctrl+C to copy', 'ok');
       }
     });
 
