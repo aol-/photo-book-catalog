@@ -927,8 +927,8 @@
       <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;padding:10px 12px;border:1px solid var(--border);border-radius:8px;background:var(--panel-soft);">
         <span class="mono" style="font-size:0.74rem;">EXPORT SCOPE:</span>
         <div style="display:flex;gap:8px;">
-          <label style="font-size:0.78rem;cursor:pointer;"><input type="radio" name="exportScope" value="all" checked> Entire Library (<span id="expAllCount">0</span>)</label>
-          <label style="font-size:0.78rem;cursor:pointer;"><input type="radio" name="exportScope" value="filtered"> Current Filtered View (<span id="expFiltCount">0</span>)</label>
+          <label style="font-size:0.78rem;cursor:pointer;"><input type="radio" name="exportScope" value="all" checked onchange="syncCitationExportLinks()"> Entire Library (<span id="expAllCount">0</span>)</label>
+          <label style="font-size:0.78rem;cursor:pointer;"><input type="radio" name="exportScope" value="filtered" onchange="syncCitationExportLinks()"> Current Filtered View (<span id="expFiltCount">0</span>)</label>
         </div>
       </div>
       <div class="export-grid">
@@ -951,6 +951,16 @@
           <h4>&#128230; Full JSON Archive (.json)</h4>
           <p>Complete lossless structured catalog export including every photo record, grouping, pairing score, and annotation.</p>
           <button class="btn" onclick="triggerExport('json')">DOWNLOAD .JSON</button>
+        </div>
+        <div class="export-card">
+          <h4>&#127891; BibTeX Citations (.bib)</h4>
+          <p>Properly LaTeX-escaped scholarly <code>@book</code> bibliography for LaTeX, BibLaTeX, JabRef, and Zotero (private contact emails stripped).</p>
+          <a class="btn btn-primary" id="expBibtexLink" href="/api/export/bibtex" onclick="return triggerCitationExport(event, 'bibtex')" style="text-align:center;text-decoration:none;">DOWNLOAD .BIB</a>
+        </div>
+        <div class="export-card">
+          <h4>&#128218; CSL-JSON Bibliography (.csl.json)</h4>
+          <p>Standard CSL-JSON 1.0.2 citation array ready for Pandoc, Zotero, Mendeley, and Citeproc workflows (private contact emails stripped).</p>
+          <a class="btn btn-cyan" id="expCslLink" href="/api/export/csl.json" onclick="return triggerCitationExport(event, 'csl.json')" style="text-align:center;text-decoration:none;">DOWNLOAD .CSL.JSON</a>
         </div>
       </div>
     </div>
@@ -2054,17 +2064,42 @@
     }
 
     // Export
-    function triggerExport(fmt) {
+    function buildExportFilterParams() {
       const scope = document.querySelector('input[name="exportScope"]:checked')?.value || 'all';
-      const params = new URLSearchParams({ format: fmt });
+      const params = new URLSearchParams();
       if (scope === 'filtered') {
         if (STATE.search.trim()) params.set('q', STATE.search.trim());
         if (STATE.specialty) params.set('specialty', STATE.specialty);
         if (STATE.role) params.set('role', STATE.role);
         if (STATE.annotatedOnly) params.set('annotated', '1');
       }
+      return params;
+    }
+
+    function syncCitationExportLinks() {
+      const qs = buildExportFilterParams().toString();
+      const suffix = qs ? `?${qs}` : '';
+      const bibEl = document.getElementById('expBibtexLink');
+      const cslEl = document.getElementById('expCslLink');
+      if (bibEl) bibEl.href = `/api/export/bibtex${suffix}`;
+      if (cslEl) cslEl.href = `/api/export/csl.json${suffix}`;
+    }
+
+    function triggerExport(fmt) {
+      const params = buildExportFilterParams();
+      params.set('format', fmt);
       window.location.href = `/api/export?${params.toString()}`;
       showToast(`Preparing ${fmt.toUpperCase()} download...`, 'ok');
+    }
+
+    function triggerCitationExport(ev, kind) {
+      syncCitationExportLinks();
+      const qs = buildExportFilterParams().toString();
+      const base = kind === 'bibtex' ? '/api/export/bibtex' : '/api/export/csl.json';
+      const url = qs ? `${base}?${qs}` : base;
+      if (ev && ev.currentTarget) ev.currentTarget.href = url;
+      showToast(`Preparing ${kind === 'bibtex' ? 'BibTeX (.bib)' : 'CSL-JSON (.csl.json)'} download...`, 'ok');
+      return true;
     }
 
     // Custom Pairing Modal
@@ -2759,7 +2794,10 @@
       } catch (e) { showToast(e.message, 'err'); }
     });
 
-    document.getElementById('btnExport').addEventListener('click', () => openModal('exportModal'));
+    document.getElementById('btnExport').addEventListener('click', () => {
+      syncCitationExportLinks();
+      openModal('exportModal');
+    });
 
     document.getElementById('btnSavePairing').addEventListener('click', async () => {
       const book_a_id = document.getElementById('pairBookA').value;

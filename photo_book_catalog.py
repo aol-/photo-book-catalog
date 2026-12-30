@@ -68,7 +68,7 @@ from pathlib import Path
 from typing import Any, Iterator
 from xml.sax.saxutils import escape as xml_escape
 
-VERSION = "1.5.0"
+VERSION = "1.6.0"
 
 
 # ---------------------------------------------------------------------------
@@ -92,10 +92,23 @@ def load_dotenv_file(path: Path) -> None:
         print(f"[ENV WARN] Failed loading {path}: {exc}", file=sys.stderr)
 
 
+def _safe_env_int(name: str, default: int, lo: int = 1, hi: int = 65535) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+        if lo <= val <= hi:
+            return val
+    except ValueError:
+        pass
+    return default
+
+
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv_file(BASE_DIR / ".env")
 
-PORT = int(os.environ.get("PORT", "8904"))
+PORT = _safe_env_int("PORT", 8904)
 BIND_HOST = os.environ.get("BIND_HOST", "127.0.0.1")
 COLLECTION_NAME = os.environ.get("COLLECTION_NAME", "my-books").strip() or "my-books"
 DATA_DIR = Path(os.environ.get("DATA_DIR", str(BASE_DIR / "data")))
@@ -4414,6 +4427,663 @@ def build_csv_bytes(catalog: dict[str, Any]) -> bytes:
     return ("\ufeff" + buf.getvalue()).encode("utf-8")
 
 
+_PRIVATE_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_BIBTEX_ESCAPE_MAP = {
+    "\\": r"\textbackslash{}",
+    "{": r"\{",
+    "}": r"\}",
+    "&": r"\&",
+    "%": r"\%",
+    "$": r"\$",
+    "#": r"\#",
+    "_": r"\_",
+    "^": r"\textasciicircum{}",
+    "~": r"\textasciitilde{}",
+}
+_CSL_CORP_RE = re.compile(
+    r"\b(?:press|society|university|institute|garden|gardens|museum|department|association|royal|"
+    r"committee|herbarium|academy|botanical|foundation|council|commission|guild|club|editorial|editors)\b",
+    re.IGNORECASE,
+)
+_NAME_SUFFIXES = {"jr.", "jr", "sr.", "sr", "ii", "iii", "iv", "v", "phd", "ph.d.", "md", "m.d."}
+_CITEKEY_STOPWORDS = {"a", "an", "the", "of", "in", "on", "for", "to", "and", "with", "by", "from", "at"}
+
+
+def _scrub_private_emails(text: Any) -> str:
+    s = str(text or "")
+    if "@" not in s:
+        return s
+    return _PRIVATE_EMAIL_RE.sub("[redacted-email]", s)
+
+
+def _escape_bibtex(text: Any) -> str:
+    cleaned = re.sub(r"[\r\n\t]+", " ", _scrub_private_emails(text))
+    cleaned = re.sub(r" {2,}", " ", cleaned).strip()
+    return "".join(_BIBTEX_ESCAPE_MAP.get(ch, ch) for ch in cleaned)
+
+
+def _coerce_positive_int(val: Any) -> int | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, int):
+        return val if val > 0 else None
+    if isinstance(val, str):
+        s = val.strip()
+        if s.isdigit():
+            n = int(s)
+            return n if n > 0 else None
+    return None
+
+
+def _escape_bibtex_author(name: Any) -> str:
+    cleaned = re.sub(r"[\r\n\t]+", " ", _scrub_private_emails(name)).strip()
+    if not cleaned:
+        return ""
+    escaped = _escape_bibtex(cleaned)
+    if "&" in cleaned or re.search(r"\band\b", cleaned, re.IGNORECASE) or _CSL_CORP_RE.search(cleaned):
+        return "{" + escaped + "}"
+    return escaped
+
+
+def _ascii_slug_token(text: str, max_len: int = 16) -> str:
+    folded = unicodedata.normalize("NFKD", str(text or "")).encode("ascii", "ignore").decode("ascii")
+    return re.sub(r"[^a-z0-9]", "", folded.lower())[:max_len]
+
+
+def _make_citation_key(book: dict[str, Any], used: set[str]) -> str:
+    authors = [str(a).strip() for a in (book.get("authors") or []) if str(a).strip()]
+    surname = ""
+    for raw_author in authors:
+        stripped = _PRIVATE_EMAIL_RE.sub("", raw_author).strip(" ,;<>()")
+        if not stripped:
+            continue
+        if "," in stripped:
+            cand_surname = _ascii_slug_token(stripped.split(",", 1)[0])
+        else:
+            tokens = [t for t in re.split(r"\s+", stripped) if t]
+            if tokens and tokens[-1].lower() in _NAME_SUFFIXES and len(tokens) > 1:
+                tokens = tokens[:-1]
+            cand_surname = _ascii_slug_token(tokens[-1] if tokens else stripped)
+        if cand_surname:
+            surname = cand_surname
+            break
+
+    year_val = _coerce_positive_int(book.get("publication_year"))
+    year_part = str(year_val) if year_val is not None else "nd"
+
+    title_words = re.findall(r"[A-Za-z0-9]+", unicodedata.normalize("NFKD", str(book.get("title") or "")).encode("ascii", "ignore").decode("ascii"))
+    sig_word = ""
+    for w in title_words:
+        wl = w.lower()
+        if wl not in _CITEKEY_STOPWORDS and len(wl) >= 2:
+            sig_word = wl[:14]
+            break
+    if not sig_word and title_words:
+        sig_word = title_words[0].lower()[:14]
+
+    base = f"{surname or 'anon'}{year_part}{sig_word}"
+    if not re.fullmatch(r"[a-z0-9_-]+", base):
+        base = _ascii_slug_token(str(book.get("id") or "book"), max_len=24) or "book"
+
+    if base not in used:
+        used.add(base)
+        return base
+    for suffix_idx in range(26):
+        cand = f"{base}{chr(ord('a') + suffix_idx)}"
+        if cand not in used:
+            used.add(cand)
+            return cand
+    n = 2
+    while True:
+        cand = f"{base}_{n}"
+        if cand not in used:
+            used.add(cand)
+            return cand
+        n += 1
+
+
+def _parse_csl_name(raw_name: Any) -> dict[str, str]:
+    cleaned = re.sub(r"\s+", " ", _scrub_private_emails(raw_name)).strip()
+    if not cleaned:
+        return {}
+    if _CSL_CORP_RE.search(cleaned) or "&" in cleaned or re.search(r"\band\b", cleaned, re.IGNORECASE):
+        return {"literal": cleaned}
+    if "," in cleaned:
+        parts = [p.strip() for p in cleaned.split(",", 1)]
+        if parts[0]:
+            out: dict[str, str] = {"family": parts[0]}
+            if len(parts) > 1 and parts[1]:
+                out["given"] = parts[1]
+            return out
+    tokens = cleaned.split(" ")
+    if len(tokens) == 1:
+        return {"literal": cleaned}
+    suffix = ""
+    if tokens[-1].lower() in _NAME_SUFFIXES and len(tokens) >= 3:
+        suffix = tokens.pop()
+    out = {"family": tokens[-1], "given": " ".join(tokens[:-1])}
+    if suffix:
+        out["suffix"] = suffix
+    return out
+
+
+def _book_citation_keywords(book: dict[str, Any]) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    raw_items: list[str] = []
+    if book.get("primary_specialty"):
+        raw_items.append(str(book["primary_specialty"]))
+    if book.get("book_role"):
+        raw_items.append(str(book["book_role"]))
+    for k in (book.get("plant_taxa") or []):
+        raw_items.append(str(k))
+    for k in (book.get("key_topics") or []):
+        raw_items.append(str(k))
+    for item in raw_items:
+        clean = re.sub(r"\s+", " ", _scrub_private_emails(item)).strip()
+        low = clean.lower()
+        if clean and low not in seen:
+            seen.add(low)
+            out.append(clean)
+    return out
+
+
+def _book_citation_notes(book: dict[str, Any]) -> str:
+    parts: list[str] = []
+    lc = _scrub_private_emails(book.get("lc_classification") or "").strip()
+    dewey = _scrub_private_emails(book.get("dewey_decimal") or "").strip()
+    if lc:
+        parts.append(f"LC: {lc}")
+    if dewey:
+        parts.append(f"Dewey: {dewey}")
+    for ann in (book.get("annotations") or []):
+        content = re.sub(r"\s+", " ", _scrub_private_emails(ann.get("content") or "")).strip()
+        if not content:
+            continue
+        ntype = re.sub(r"\s+", " ", _scrub_private_emails(ann.get("note_type") or "note")).strip()
+        parts.append(f"[{ntype}] {content}")
+    return " | ".join(parts)
+
+
+def build_bibtex_bytes(catalog: dict[str, Any]) -> bytes:
+    """Build a properly escaped BibTeX (.bib) export from catalog books (never leaking private emails)."""
+    books = catalog.get("books") or []
+    safe_col = re.sub(r"[\r\n]+", " ", _scrub_private_emails(COLLECTION_NAME)).strip() or "library"
+    lines = [
+        f"% Photo Book Catalog BibTeX Export (v{VERSION})",
+        f"% Collection: {safe_col}",
+        f"% Exported: {now_iso()} | Books: {len(books)}",
+        "",
+    ]
+    used_keys: set[str] = set()
+    for b in books:
+        citekey = _make_citation_key(b, used_keys)
+        title = str(b.get("title") or "").strip()
+        subtitle = str(b.get("subtitle") or "").strip()
+        full_title = f"{title}: {subtitle}" if (title and subtitle) else (title or subtitle or "Untitled")
+
+        fields: list[tuple[str, str]] = [("title", _escape_bibtex(full_title))]
+        authors = [_escape_bibtex_author(a) for a in (b.get("authors") or [])]
+        authors = [a for a in authors if a]
+        if authors:
+            fields.append(("author", " and ".join(authors)))
+        editors = [_escape_bibtex_author(e) for e in (b.get("contributors") or [])]
+        editors = [e for e in editors if e]
+        if editors:
+            fields.append(("editor", " and ".join(editors)))
+        if b.get("publisher"):
+            fields.append(("publisher", _escape_bibtex(b["publisher"])))
+        year_val = _coerce_positive_int(b.get("publication_year"))
+        if year_val is not None:
+            fields.append(("year", str(year_val)))
+        if b.get("edition"):
+            fields.append(("edition", _escape_bibtex(b["edition"])))
+        isbn = str(b.get("isbn_13") or b.get("isbn_10") or "").strip()
+        if isbn:
+            fields.append(("isbn", _escape_bibtex(isbn)))
+        pages_val = _coerce_positive_int(b.get("page_count"))
+        if pages_val is not None:
+            fields.append(("pagetotal", str(pages_val)))
+        if b.get("language"):
+            fields.append(("language", _escape_bibtex(b["language"])))
+        kws = _book_citation_keywords(b)
+        if kws:
+            fields.append(("keywords", _escape_bibtex(", ".join(kws))))
+        if b.get("default_description"):
+            fields.append(("abstract", _escape_bibtex(b["default_description"])))
+        note_str = _book_citation_notes(b)
+        if note_str:
+            fields.append(("note", _escape_bibtex(note_str)))
+
+        lines.append(f"@book{{{citekey},")
+        for idx, (k, v) in enumerate(fields):
+            comma = "," if idx + 1 < len(fields) else ""
+            lines.append(f"  {k} = {{{v}}}{comma}")
+        lines.append("}")
+        lines.append("")
+    return "\n".join(lines).encode("utf-8")
+
+
+def build_csl_json_bytes(catalog: dict[str, Any]) -> bytes:
+    """Build a CSL-JSON 1.0.2 bibliography array from catalog books (never leaking private emails)."""
+    books = catalog.get("books") or []
+    items: list[dict[str, Any]] = []
+    used_keys: set[str] = set()
+    for b in books:
+        citekey = _make_citation_key(b, used_keys)
+        title = re.sub(r"\s+", " ", _scrub_private_emails(b.get("title") or "")).strip()
+        subtitle = re.sub(r"\s+", " ", _scrub_private_emails(b.get("subtitle") or "")).strip()
+        full_title = f"{title}: {subtitle}" if (title and subtitle) else (title or subtitle or "Untitled")
+
+        entry: dict[str, Any] = {
+            "id": citekey,
+            "type": "book",
+            "title": full_title,
+        }
+        if title and subtitle:
+            entry["title-short"] = title
+
+        csl_authors = [p for p in (_parse_csl_name(a) for a in (b.get("authors") or [])) if p]
+        if csl_authors:
+            entry["author"] = csl_authors
+        csl_editors = [p for p in (_parse_csl_name(e) for e in (b.get("contributors") or [])) if p]
+        if csl_editors:
+            entry["editor"] = csl_editors
+
+        publisher = re.sub(r"\s+", " ", _scrub_private_emails(b.get("publisher") or "")).strip()
+        if publisher:
+            entry["publisher"] = publisher
+
+        year_val = _coerce_positive_int(b.get("publication_year"))
+        if year_val is not None:
+            entry["issued"] = {"date-parts": [[year_val]]}
+
+        edition = re.sub(r"\s+", " ", _scrub_private_emails(b.get("edition") or "")).strip()
+        if edition:
+            entry["edition"] = edition
+
+        isbn = _scrub_private_emails(b.get("isbn_13") or b.get("isbn_10") or "").strip()
+        if isbn:
+            entry["ISBN"] = isbn
+
+        pages_val = _coerce_positive_int(b.get("page_count"))
+        if pages_val is not None:
+            entry["number-of-pages"] = str(pages_val)
+
+        lang = _scrub_private_emails(b.get("language") or "").strip()
+        if lang:
+            entry["language"] = lang
+
+        call_num = _scrub_private_emails(b.get("lc_classification") or b.get("dewey_decimal") or "").strip()
+        if call_num:
+            entry["call-number"] = call_num
+
+        kws = _book_citation_keywords(b)
+        if kws:
+            entry["keyword"] = ", ".join(kws)
+
+        desc = re.sub(r"\s+", " ", _scrub_private_emails(b.get("default_description") or "")).strip()
+        if desc:
+            entry["abstract"] = desc
+
+        note_str = _book_citation_notes(b)
+        if note_str:
+            entry["note"] = note_str
+
+        items.append(entry)
+    return (json.dumps(items, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+
+
+def _safe_json_str_list(raw: Any) -> list[str]:
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw) if isinstance(raw, str) else raw
+        if isinstance(parsed, list):
+            return [str(x).strip() for x in parsed if str(x).strip()]
+    except Exception:
+        pass
+    return []
+
+
+def run_vault_doctor(data_dir: Path | None = None, *, include_paths: bool = True) -> dict[str, Any]:
+    """Strictly read-only vault health & integrity diagnostic (never creates or mutates files)."""
+    ddir = (Path(data_dir) if data_dir is not None else DATA_DIR).resolve()
+    db_file = ddir / "catalog.db"
+    wal_file = ddir / "catalog.db-wal"
+    shm_file = ddir / "catalog.db-shm"
+    pdir = ddir / "photos"
+    sdir = ddir / "snapshots"
+
+    def _safe_file_size(p: Path) -> int:
+        try:
+            return p.stat().st_size if p.is_file() else 0
+        except OSError:
+            return 0
+
+    def _safe_dir_bytes(d: Path, recursive: bool = False) -> int:
+        if not d.is_dir():
+            return 0
+        total = 0
+        try:
+            it = d.rglob("*") if recursive else d.iterdir()
+            for entry in it:
+                try:
+                    if entry.is_file() and not entry.is_symlink():
+                        total += entry.stat().st_size
+                except OSError:
+                    continue
+        except OSError:
+            pass
+        return total
+
+    db_exists = db_file.is_file()
+    db_bytes = _safe_file_size(db_file)
+    wal_bytes = _safe_file_size(wal_file)
+    shm_bytes = _safe_file_size(shm_file)
+    photos_dir_bytes = _safe_dir_bytes(pdir, recursive=False)
+    snapshots_dir_bytes = _safe_dir_bytes(sdir, recursive=True)
+
+    errors: list[str] = []
+    warnings: list[str] = []
+    checks: list[dict[str, Any]] = []
+
+    def _safe_exc_msg(exc: BaseException) -> str:
+        if include_paths:
+            return str(exc)
+        if isinstance(exc, OSError) and exc.strerror:
+            msg = str(exc.strerror)
+        else:
+            msg = str(exc)
+        for p in (str(pdir), str(sdir), str(db_file), str(ddir)):
+            if p and p in msg:
+                msg = msg.replace(p, "<vault>")
+        return msg
+
+    # 1. Snapshots inspection (strictly read-only)
+    snapshot_count = 0
+    corrupt_snapshots: list[str] = []
+    if sdir.is_dir():
+        try:
+            snap_children = sorted(sdir.iterdir())
+        except OSError as exc:
+            errors.append(f"Cannot read snapshots directory: {_safe_exc_msg(exc)}")
+            snap_children = []
+        for child in snap_children:
+            if not child.is_dir() or child.is_symlink():
+                continue
+            mf = child / "manifest.json"
+            dbf = child / "catalog.sqlite"
+            if mf.is_file() and dbf.is_file() and not mf.is_symlink() and not dbf.is_symlink():
+                try:
+                    parsed_mf = json.loads(mf.read_text(encoding="utf-8"))
+                    db_sz = dbf.stat().st_size
+                    with dbf.open("rb") as fh:
+                        header = fh.read(16)
+                    if isinstance(parsed_mf, dict) and db_sz >= 100 and header == b"SQLite format 3\x00":
+                        snapshot_count += 1
+                    else:
+                        corrupt_snapshots.append(child.name)
+                except Exception:
+                    corrupt_snapshots.append(child.name)
+            elif child.name.startswith("snap_"):
+                corrupt_snapshots.append(child.name)
+    if corrupt_snapshots:
+        warnings.append(f"{len(corrupt_snapshots)} snapshot directory(ies) incomplete or corrupt: {', '.join(corrupt_snapshots[:5])}")
+
+    # 2. Disk photo inventory (strictly read-only)
+    disk_photo_files: list[str] = []
+    if pdir.is_dir():
+        try:
+            for entry in sorted(pdir.iterdir(), key=lambda p: p.name):
+                if entry.is_file() or entry.is_symlink():
+                    disk_photo_files.append(entry.name)
+        except OSError as exc:
+            errors.append(f"Cannot read photos directory: {_safe_exc_msg(exc)}")
+
+    wal_mode = "missing"
+    qc_ok = False
+    qc_msgs: list[str] = []
+    book_count = 0
+    photo_record_count = 0
+    missing_photos: list[dict[str, Any]] = []
+    orphaned_photos: list[str] = []
+    dup_pair_count = 0
+    dup_affected_count = 0
+
+    if not db_exists:
+        err_msg = f"SQLite catalog database not found ({db_file.name})"
+        errors.append(err_msg)
+        qc_msgs = [err_msg]
+        checks.append({"name": "sqlite_database", "status": "error", "detail": err_msg})
+    else:
+        db_uri = f"file:{urllib.parse.quote(str(db_file), safe='/')}?mode=ro"
+        conn: sqlite3.Connection | None = None
+        try:
+            try:
+                conn = sqlite3.connect(db_uri, uri=True, timeout=5.0, check_same_thread=False)
+                conn.row_factory = sqlite3.Row
+                conn.execute("PRAGMA busy_timeout=5000;")
+                jm_row = conn.execute("PRAGMA journal_mode;").fetchone()
+            except sqlite3.OperationalError:
+                if wal_bytes > 0:
+                    raise
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                conn = sqlite3.connect(db_uri + "&immutable=1", uri=True, timeout=5.0, check_same_thread=False)
+                conn.row_factory = sqlite3.Row
+                jm_row = conn.execute("PRAGMA journal_mode;").fetchone()
+            wal_mode = str(jm_row[0]).lower() if jm_row else "unknown"
+            qc_rows = conn.execute("PRAGMA quick_check;").fetchall()
+            qc_msgs = [str(r[0]) for r in qc_rows]
+            qc_ok = len(qc_msgs) == 1 and qc_msgs[0].lower() == "ok"
+            if not qc_ok:
+                errors.append(f"SQLite PRAGMA quick_check failed: {'; '.join(qc_msgs[:5])}")
+            checks.append({
+                "name": "sqlite_quick_check",
+                "status": "ok" if qc_ok else "error",
+                "detail": qc_msgs[0] if qc_msgs else "empty result",
+            })
+            if wal_mode != "wal":
+                warnings.append(f"SQLite journal_mode is '{wal_mode}' (expected 'wal')")
+            checks.append({
+                "name": "sqlite_wal_mode",
+                "status": "ok" if wal_mode == "wal" else "warn",
+                "detail": f"journal_mode={wal_mode} (db={db_bytes}B, wal={wal_bytes}B, shm={shm_bytes}B)",
+            })
+
+            tables = {
+                str(r[0])
+                for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            }
+            required_tables = {"books", "book_photos"}
+            missing_tables = sorted(required_tables - tables)
+            if missing_tables:
+                err_msg = f"Missing required SQLite table(s): {', '.join(missing_tables)}"
+                errors.append(err_msg)
+                checks.append({"name": "sqlite_schema", "status": "error", "detail": err_msg})
+            else:
+                checks.append({"name": "sqlite_schema", "status": "ok", "detail": f"{len(tables)} tables present"})
+                book_rows = conn.execute(
+                    "SELECT id, title, authors_json, isbn_13, isbn_10, publication_year FROM books ORDER BY created_at DESC"
+                ).fetchall()
+                book_count = len(book_rows)
+                light_books = [
+                    {
+                        "id": str(r["id"]),
+                        "title": str(r["title"] or ""),
+                        "authors": _safe_json_str_list(r["authors_json"]),
+                        "isbn_13": str(r["isbn_13"] or ""),
+                        "isbn_10": str(r["isbn_10"] or ""),
+                        "publication_year": r["publication_year"],
+                        "primary_photo_id": "",
+                        "photos": [],
+                    }
+                    for r in book_rows
+                ]
+                dup_info = compute_catalog_duplicates(light_books, threshold=0.78)
+                dup_pair_count = int(dup_info["duplicate_pair_count"])
+                dup_affected_count = int(dup_info["affected_book_count"])
+                if dup_pair_count > 0:
+                    warnings.append(
+                        f"{dup_pair_count} possible duplicate pair(s) detected across {dup_affected_count} book(s)"
+                    )
+
+                pdir_resolved = pdir.resolve()
+                photo_rows = conn.execute(
+                    "SELECT id, book_id, file_name, thumb_name FROM book_photos ORDER BY id ASC"
+                ).fetchall()
+                photo_record_count = len(photo_rows)
+                expected_names: set[str] = set()
+                for pr in photo_rows:
+                    pid = str(pr["id"] or "")
+                    bid = str(pr["book_id"] or "")
+                    fname = str(pr["file_name"] or "").strip()
+                    tname = str(pr["thumb_name"] or "").strip()
+                    if pid:
+                        expected_names.add(f"{pid}_orig.jpg")
+                    for kind, nm in (("full", fname), ("thumb", tname)):
+                        if not nm:
+                            if kind == "full":
+                                missing_photos.append({"photo_id": pid, "book_id": bid, "kind": kind, "file_name": ""})
+                            continue
+                        if Path(nm).name != nm or nm in (".", ".."):
+                            missing_photos.append({"photo_id": pid, "book_id": bid, "kind": kind, "file_name": nm})
+                            continue
+                        expected_names.add(nm)
+                        fp = pdir / nm
+                        try:
+                            if fp.is_symlink() or fp.resolve().parent != pdir_resolved or not fp.is_file() or fp.stat().st_size <= 0:
+                                missing_photos.append({"photo_id": pid, "book_id": bid, "kind": kind, "file_name": nm})
+                        except OSError:
+                            missing_photos.append({"photo_id": pid, "book_id": bid, "kind": kind, "file_name": nm})
+
+                orphaned_photos = [nm for nm in disk_photo_files if nm not in expected_names]
+                if missing_photos:
+                    errors.append(f"{len(missing_photos)} referenced photo file(s) missing, symlinked, or empty on disk")
+                if orphaned_photos:
+                    warnings.append(f"{len(orphaned_photos)} orphaned photo file(s) in photos/ not referenced in catalog.db")
+        except (sqlite3.DatabaseError, OSError) as exc:
+            safe_exc = _safe_exc_msg(exc)
+            err_msg = f"Failed reading SQLite database: {safe_exc}"
+            errors.append(err_msg)
+            wal_mode = "error"
+            qc_ok = False
+            qc_msgs = [safe_exc]
+            checks.append({"name": "sqlite_quick_check", "status": "error", "detail": safe_exc})
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    checks.append({
+        "name": "photo_files",
+        "status": "error" if missing_photos else ("warn" if orphaned_photos else "ok"),
+        "detail": (
+            f"records={photo_record_count}, disk={len(disk_photo_files)}, "
+            f"missing={len(missing_photos)}, orphaned={len(orphaned_photos)}"
+        ),
+    })
+    checks.append({
+        "name": "snapshots",
+        "status": "warn" if corrupt_snapshots else "ok",
+        "detail": f"valid={snapshot_count}, corrupt={len(corrupt_snapshots)}",
+    })
+    checks.append({
+        "name": "duplicate_candidates",
+        "status": "warn" if dup_pair_count > 0 else "ok",
+        "detail": f"pairs={dup_pair_count}, affected_books={dup_affected_count}",
+    })
+
+    ok = len(errors) == 0
+    status = "error" if not ok else ("warn" if warnings else "ok")
+    storage_obj: dict[str, Any] = {
+        "db_exists": db_exists,
+        "db_bytes": db_bytes,
+        "wal_bytes": wal_bytes,
+        "shm_bytes": shm_bytes,
+        "total_db_bytes": db_bytes + wal_bytes + shm_bytes,
+        "photos_dir_bytes": photos_dir_bytes,
+        "snapshots_dir_bytes": snapshots_dir_bytes,
+    }
+    if include_paths:
+        storage_obj["data_dir"] = str(ddir)
+
+    return {
+        "ok": ok,
+        "status": status,
+        "version": VERSION,
+        "ts": now_iso(),
+        "collection": COLLECTION_NAME,
+        "wal_mode": wal_mode,
+        "quick_check": {
+            "ok": qc_ok,
+            "result": qc_msgs[0] if qc_msgs else "error",
+            "messages": qc_msgs[:20],
+        },
+        "db_bytes": db_bytes,
+        "wal_bytes": wal_bytes,
+        "shm_bytes": shm_bytes,
+        "book_count": book_count,
+        "photo_record_count": photo_record_count,
+        "snapshot_count": snapshot_count,
+        "duplicate_candidate_count": dup_pair_count,
+        "duplicate_affected_books": dup_affected_count,
+        "storage": storage_obj,
+        "photos": {
+            "db_records": photo_record_count,
+            "disk_files": len(disk_photo_files),
+            "missing_count": len(missing_photos),
+            "missing_files": missing_photos[:50],
+            "orphaned_count": len(orphaned_photos),
+            "orphaned_files": orphaned_photos[:50],
+        },
+        "snapshots": {
+            "count": snapshot_count,
+            "corrupt_count": len(corrupt_snapshots),
+            "corrupt_dirs": corrupt_snapshots[:20],
+        },
+        "duplicates": {
+            "candidate_pair_count": dup_pair_count,
+            "affected_book_count": dup_affected_count,
+        },
+        "checks": checks,
+        "errors": errors,
+        "warnings": warnings,
+    }
+
+
+def format_vault_doctor_report(report: dict[str, Any]) -> str:
+    st = report.get("storage") or {}
+    ph = report.get("photos") or {}
+    sn = report.get("snapshots") or {}
+    dp = report.get("duplicates") or {}
+    qc = report.get("quick_check") or {}
+    lines = [
+        f"=== Photo Book Catalog Vault Doctor v{report.get('version', VERSION)} ({str(report.get('status', 'unknown')).upper()}) ===",
+        f"Collection : {report.get('collection', COLLECTION_NAME)}",
+        f"Data Dir   : {st.get('data_dir', str(DATA_DIR))}",
+        f"SQLite     : quick_check={qc.get('result', 'unknown')} | journal_mode={report.get('wal_mode', 'unknown')}",
+        f"DB Sizes   : db={st.get('db_bytes', 0)} B | wal={st.get('wal_bytes', 0)} B | shm={st.get('shm_bytes', 0)} B",
+        f"Catalog    : books={report.get('book_count', 0)} | photo_records={ph.get('db_records', 0)} | disk_photos={ph.get('disk_files', 0)}",
+        f"Photo Audit: missing={ph.get('missing_count', 0)} | orphaned={ph.get('orphaned_count', 0)}",
+        f"Snapshots  : valid={sn.get('count', 0)} | corrupt={sn.get('corrupt_count', 0)} | bytes={st.get('snapshots_dir_bytes', 0)} B",
+        f"Duplicates : candidate_pairs={dp.get('candidate_pair_count', 0)} | affected_books={dp.get('affected_book_count', 0)}",
+    ]
+    for err in report.get("errors") or []:
+        lines.append(f"  [ERROR] {err}")
+    for warn in report.get("warnings") or []:
+        lines.append(f"  [WARN]  {warn}")
+    if not report.get("errors") and not report.get("warnings"):
+        lines.append("  All vault integrity checks passed cleanly.")
+    return "\n".join(lines)
+
+
 def build_feedback_csv_bytes(feedback_list: list[dict[str, Any]]) -> bytes:
     buf = io.StringIO()
     writer = csv.writer(buf)
@@ -5920,20 +6590,8 @@ class HLibHandler(BaseHTTPRequestHandler):
 
         try:
             if path == "/api/health":
-                wal_mode = "unknown"
-                try:
-                    conn = get_db(read_only=True)
-                    try:
-                        row = conn.execute("PRAGMA journal_mode;").fetchone()
-                        if row:
-                            wal_mode = str(row[0]).lower()
-                    finally:
-                        conn.close()
-                except Exception:
-                    wal_mode = "error"
-                self._send_json(
-                    {"ok": True, "version": VERSION, "ts": now_iso(), "collection": COLLECTION_NAME, "wal_mode": wal_mode}
-                )
+                report = run_vault_doctor(DATA_DIR, include_paths=False)
+                self._send_json(report, 200 if report["ok"] else 503)
                 return
 
             if path == "/api/bootstrap":
@@ -6142,6 +6800,34 @@ class HLibHandler(BaseHTTPRequestHandler):
                 )
                 return
 
+            if path == "/api/export/bibtex":
+                with DB_LOCK:
+                    cat = get_full_catalog()
+                cat = filter_catalog(cat, qs)
+                date_str = dt.datetime.now().strftime("%Y-%m-%d")
+                slug = re.sub(r"[^a-z0-9_-]+", "-", COLLECTION_NAME.lower()).strip("-") or "library"
+                data = build_bibtex_bytes(cat)
+                self._send_bytes(
+                    data,
+                    "application/x-bibtex; charset=utf-8",
+                    filename=f"{slug}-catalog-{date_str}.bib",
+                )
+                return
+
+            if path == "/api/export/csl.json":
+                with DB_LOCK:
+                    cat = get_full_catalog()
+                cat = filter_catalog(cat, qs)
+                date_str = dt.datetime.now().strftime("%Y-%m-%d")
+                slug = re.sub(r"[^a-z0-9_-]+", "-", COLLECTION_NAME.lower()).strip("-") or "library"
+                data = build_csl_json_bytes(cat)
+                self._send_bytes(
+                    data,
+                    "application/vnd.citationstyles.csl+json; charset=utf-8",
+                    filename=f"{slug}-catalog-{date_str}.csl.json",
+                )
+                return
+
             if path == "/api/export":
                 fmt = (qs.get("format", ["xlsx"])[0] or "xlsx").strip().lower()
                 with DB_LOCK:
@@ -6168,6 +6854,22 @@ class HLibHandler(BaseHTTPRequestHandler):
                 if fmt == "json":
                     data = json.dumps(cat, indent=2, ensure_ascii=False).encode("utf-8")
                     self._send_bytes(data, "application/json; charset=utf-8", filename=f"{slug}-catalog-{date_str}.json")
+                    return
+                if fmt in ("bibtex", "bib"):
+                    data = build_bibtex_bytes(cat)
+                    self._send_bytes(
+                        data,
+                        "application/x-bibtex; charset=utf-8",
+                        filename=f"{slug}-catalog-{date_str}.bib",
+                    )
+                    return
+                if fmt in ("csl", "csljson", "csl.json"):
+                    data = build_csl_json_bytes(cat)
+                    self._send_bytes(
+                        data,
+                        "application/vnd.citationstyles.csl+json; charset=utf-8",
+                        filename=f"{slug}-catalog-{date_str}.csl.json",
+                    )
                     return
                 self._send_json({"ok": False, "error": f"Unsupported export format: {fmt}"}, 400)
                 return
@@ -7149,8 +7851,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--log-change-version", default="", help="Optional version tag for --log-change-title")
     p.add_argument("--log-change-feedback", default="", help="Optional feedback ID linked to this site change")
     p.add_argument("--realign-existing", action="store_true", help="Backup originals, trim background & square-align all existing photos, then exit")
+    p.add_argument("--doctor", action="store_true", help="Run read-only vault integrity diagnostics (SQLite quick_check, photo audit, DB/WAL sizes, snapshots, duplicates) and exit")
+    p.add_argument("--json", dest="json_out", action="store_true", help="Emit structured JSON output (for --doctor)")
     p.add_argument("--version", action="version", version=f"photo-book-catalog {VERSION}")
-    return p.parse_args(argv)
+    args = p.parse_args(argv)
+    if args.doctor and (args.realign_existing or args.log_change_title):
+        p.error("--doctor cannot be combined with mutating flags (--realign-existing / --log-change-title)")
+    return args
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -7164,6 +7871,16 @@ def main(argv: list[str] | None = None) -> None:
         STATIC_DIR = Path(args.static_dir).resolve()
     elif (BASE_DIR / "index.html").exists() and os.environ.get("SERVE_STATIC", "0") in ("1", "true", "True"):
         STATIC_DIR = BASE_DIR
+
+    if args.doctor:
+        report = run_vault_doctor(DATA_DIR, include_paths=True)
+        if args.json_out:
+            print(json.dumps(report, indent=2))
+        else:
+            print(format_vault_doctor_report(report))
+        if not report["ok"]:
+            raise SystemExit(1)
+        return
 
     init_db()
 

@@ -5,9 +5,11 @@ import base64
 import io
 import json
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -983,6 +985,388 @@ class TestPhotoBookInventory(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_vault_doctor_cli_and_api_health(self) -> None:
+        self._insert_sample_books()
+        script = Path(server.__file__).resolve()
+
+        # 1. Healthy vault via run_vault_doctor() & CLI --doctor --json (even with bad PORT env)
+        rep = server.run_vault_doctor(self.tmpdir)
+        self.assertTrue(rep["ok"])
+        self.assertEqual(rep["status"], "ok")
+        self.assertTrue(rep["quick_check"]["ok"])
+        self.assertEqual(rep["wal_mode"], "wal")
+        self.assertGreater(rep["db_bytes"], 0)
+        self.assertGreaterEqual(rep["snapshot_count"], 1)
+        self.assertEqual(rep["book_count"], 3)
+        self.assertEqual(rep["photos"]["missing_count"], 0)
+        self.assertEqual(rep["photos"]["orphaned_count"], 0)
+        self.assertEqual(rep["duplicate_candidate_count"], 0)
+
+        env = dict(os.environ, PORT="not_a_port")
+        proc = subprocess.run(
+            [sys.executable, str(script), "--data-dir", str(self.tmpdir), "--doctor", "--json"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        cli_rep = json.loads(proc.stdout)
+        self.assertTrue(cli_rep["ok"])
+        self.assertTrue(cli_rep["quick_check"]["ok"])
+        self.assertEqual(cli_rep["book_count"], 3)
+
+        # Human-readable --doctor exits 0
+        proc_txt = subprocess.run(
+            [sys.executable, str(script), "--data-dir", str(self.tmpdir), "--doctor"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc_txt.returncode, 0, proc_txt.stderr)
+        self.assertIn("Vault Doctor", proc_txt.stdout)
+
+        # 2. Strictly read-only on non-existent --data-dir (must NOT create directory or DB)
+        missing_dir = self.tmpdir / "never_create_me"
+        proc_miss = subprocess.run(
+            [sys.executable, str(script), "--data-dir", str(missing_dir), "--doctor", "--json"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc_miss.returncode, 1)
+        self.assertFalse(missing_dir.exists())
+        miss_rep = json.loads(proc_miss.stdout)
+        self.assertFalse(miss_rep["ok"])
+        self.assertFalse(miss_rep["storage"]["db_exists"])
+
+        # 3. Corrupt SQLite file reports quick_check failure cleanly (exit 1, valid JSON)
+        corrupt_dir = self.tmpdir / "corrupt_vault"
+        corrupt_dir.mkdir(parents=True, exist_ok=True)
+        (corrupt_dir / "catalog.db").write_bytes(b"NOT A VALID SQLITE DATABASE FILE" * 16)
+        proc_corrupt = subprocess.run(
+            [sys.executable, str(script), "--data-dir", str(corrupt_dir), "--doctor", "--json"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc_corrupt.returncode, 1)
+        corrupt_rep = json.loads(proc_corrupt.stdout)
+        self.assertFalse(corrupt_rep["ok"])
+        self.assertFalse(corrupt_rep["quick_check"]["ok"])
+
+        # 4. Orphaned photo file + duplicate candidate -> status="warn", ok=True
+        orphan = self.tmpdir / "photos" / "ph_stray_orphan.jpg"
+        orphan.write_bytes(make_minimal_baseline_jpeg())
+        ts = server.now_iso()
+        with server.DB_LOCK:
+            conn = server.get_db()
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO books (id, title, authors_json, isbn_13, created_at, updated_at)
+                    VALUES ('bk_dup_doc', 'Japanese Maples', '["J. D. Vertrees"]', '9780881929324', ?, ?)
+                    """,
+                    (ts, ts),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+        rep_warn = server.run_vault_doctor(self.tmpdir)
+        self.assertTrue(rep_warn["ok"])
+        self.assertEqual(rep_warn["status"], "warn")
+        self.assertEqual(rep_warn["photos"]["orphaned_count"], 1)
+        self.assertIn("ph_stray_orphan.jpg", rep_warn["photos"]["orphaned_files"])
+        self.assertGreaterEqual(rep_warn["duplicate_candidate_count"], 1)
+
+        # 5. Live GET /api/health returns full diagnostics without leaking host data_dir, and 503 when photo is missing
+        srv = server.ThreadingHTTPServer(("127.0.0.1", 0), server.HLibHandler)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/health", timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+                h_ok = json.loads(resp.read().decode("utf-8"))
+            self.assertTrue(h_ok["ok"])
+            self.assertTrue(h_ok["quick_check"]["ok"])
+            self.assertNotIn("data_dir", h_ok["storage"])
+            self.assertEqual(h_ok["photos"]["orphaned_count"], 1)
+            self.assertGreaterEqual(h_ok["duplicate_candidate_count"], 1)
+
+            # Delete one referenced photo file -> GET /api/health returns 503 with missing_count >= 1
+            cat = server.get_full_catalog()
+            victim_book = next(b for b in cat["books"] if b["photos"])
+            victim_name = victim_book["photos"][0]["file_name"]
+            (self.tmpdir / "photos" / victim_name).unlink()
+            with self.assertRaises(urllib.error.HTTPError) as err_cm:
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/api/health", timeout=5)
+            try:
+                self.assertEqual(err_cm.exception.code, 503)
+                h_bad = json.loads(err_cm.exception.read().decode("utf-8"))
+            finally:
+                err_cm.exception.close()
+            self.assertFalse(h_bad["ok"])
+            self.assertEqual(h_bad["status"], "error")
+            self.assertGreaterEqual(h_bad["photos"]["missing_count"], 1)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # 6. Cycle 2 regressions: corrupt snapshot SQLite, symlinked photo escape, include_paths=False OSError scrubbing, conflicting flags
+        # a) Corrupt snapshot SQLite (valid manifest.json + garbage catalog.sqlite) flagged as corrupt, NOT valid
+        bad_snap = self.tmpdir / "snapshots" / "snap_20261230_000000_corrupt"
+        bad_snap.mkdir(parents=True, exist_ok=True)
+        (bad_snap / "manifest.json").write_text(json.dumps({"id": bad_snap.name, "created_at": ts}), encoding="utf-8")
+        (bad_snap / "catalog.sqlite").write_bytes(b"NOT A SQLITE DB" * 20)
+        rep_snap = server.run_vault_doctor(self.tmpdir)
+        self.assertGreaterEqual(rep_snap["snapshots"]["corrupt_count"], 1)
+        self.assertIn(bad_snap.name, rep_snap["snapshots"]["corrupt_dirs"])
+        self.assertEqual(rep_snap["snapshots"]["count"], 1)  # only baseline is valid
+
+        # b) Symlinked photo escaping photos/ rejected
+        symlink_vault = self.tmpdir / "symlink_vault"
+        orig_dir = server.DATA_DIR
+        try:
+            server.DATA_DIR = symlink_vault
+            server.init_db()
+            ext_target = self.tmpdir / "outside_secret.txt"
+            ext_target.write_text("do not serve", encoding="utf-8")
+            (symlink_vault / "photos" / "ph_escape.jpg").symlink_to(ext_target)
+            with server.DB_LOCK:
+                c = server.get_db()
+                try:
+                    c.execute(
+                        "INSERT INTO books (id, title, created_at, updated_at) VALUES ('bk_sym', 'Symlink Test', ?, ?)",
+                        (ts, ts),
+                    )
+                    c.execute(
+                        """
+                        INSERT INTO book_photos (id, book_id, file_name, thumb_name, created_at)
+                        VALUES ('ph_escape', 'bk_sym', 'ph_escape.jpg', '', ?)
+                        """,
+                        (ts,),
+                    )
+                    c.commit()
+                finally:
+                    c.close()
+            rep_sym = server.run_vault_doctor(symlink_vault)
+            self.assertFalse(rep_sym["ok"])
+            self.assertGreaterEqual(rep_sym["photos"]["missing_count"], 1)
+
+            # c) include_paths=False scrubs host path from OSError (chmod 000 photos/)
+            pdir_perm = symlink_vault / "photos"
+            pdir_perm.chmod(0o000)
+            try:
+                rep_perm = server.run_vault_doctor(symlink_vault, include_paths=False)
+                serialized = json.dumps(rep_perm)
+                self.assertNotIn(str(symlink_vault), serialized)
+            finally:
+                pdir_perm.chmod(0o755)
+        finally:
+            server.DATA_DIR = orig_dir
+
+        # d) Conflicting --doctor + mutating flags rejected with exit 2
+        for bad_args in (["--doctor", "--realign-existing"], ["--doctor", "--log-change-title", "Nope"]):
+            proc_conf = subprocess.run(
+                [sys.executable, str(script), "--data-dir", str(self.tmpdir), *bad_args],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_conf.returncode, 2)
+
+    def test_scholarly_citation_exports_bibtex_and_csl_json(self) -> None:
+        self._insert_sample_books()
+        ts = server.now_iso()
+        with server.DB_LOCK:
+            conn = server.get_db()
+            try:
+                # Special-characters stress book + duplicate citekey sibling + private emails to verify scrubbing
+                conn.execute(
+                    """
+                    INSERT INTO books (
+                        id, title, subtitle, authors_json, contributors_json, isbn_13, publisher,
+                        publication_year, edition, page_count, language, lc_classification,
+                        default_description, primary_specialty, book_role, plant_taxa_json, key_topics_json,
+                        created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        "bk_0000000004",
+                        r"Cacti & Succulents: 100% {Hardy} #1 $50_Guide \ ^ ~",
+                        "Cold-Frame Trials",
+                        json.dumps(["Jane O'Connor", "Royal Botanic Gardens, Kew", "John Smith Jr."]),
+                        json.dumps(["Editorial Committee"]),
+                        "9780123456786",
+                        "Timber & Press_Co",
+                        2024,
+                        "2nd Ed.",
+                        312,
+                        "en",
+                        "SB438",
+                        "Field notes on hardy cacti. Contact curator.private@example.org for seeds.",
+                        "Orchids, Succulents & Tropicals",
+                        "Scientific / Academic",
+                        json.dumps(["Opuntia", "Agave"]),
+                        json.dumps(["cold hardiness", "grit mix"]),
+                        ts,
+                        ts,
+                    ),
+                )
+                # Colliding citekey book (same first author surname, year, and title lead word)
+                conn.execute(
+                    """
+                    INSERT INTO books (
+                        id, title, authors_json, publication_year, default_description, created_at, updated_at
+                    ) VALUES ('bk_0000000005', 'Japanese Maples Revised', '["J. D. Vertrees"]', 2009, 'Companion edition.', ?, ?)
+                    """,
+                    (ts, ts),
+                )
+                # Private reviewer feedback with secret contact_email must NEVER leak into citation exports
+                conn.execute(
+                    """
+                    INSERT INTO reviewer_feedback (
+                        id, reviewer_name, contact_email, category, sentiment, book_id, book_title, message, created_at
+                    ) VALUES ('fb_deadbeef01', 'Private Reviewer', 'secret.reviewer@private-vault.test', 'catalog_data', 'suggestion', 'bk_0000000001', 'Manual of Woody Landscape Plants', 'Fix edition typo', ?)
+                    """,
+                    (ts,),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO book_annotations (id, book_id, note_type, content, author_label, is_pinned, created_at, updated_at)
+                    VALUES ('an_0000000002', 'bk_0000000004', 'provenance', 'Loaned from friend.email@private-vault.test in 2025.', 'Curator', 1, ?, ?)
+                    """,
+                    (ts, ts),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+        srv = server.ThreadingHTTPServer(("127.0.0.1", 0), server.HLibHandler)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            # 1. GET /api/export/bibtex
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/export/bibtex", timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertIn("x-bibtex", resp.headers.get("Content-Type", "").lower())
+                self.assertIn(".bib", resp.headers.get("Content-Disposition", ""))
+                bib_text = resp.read().decode("utf-8")
+
+            citekeys = re.findall(r"^@book\{([^,]+),", bib_text, flags=re.MULTILINE)
+            self.assertEqual(len(citekeys), 5)
+            self.assertEqual(len(set(citekeys)), 5)  # Strictly unique citekeys!
+            # Proper LaTeX/BibTeX escaping verified
+            self.assertIn(r"Cacti \& Succulents: 100\% \{Hardy\} \#1 \$50\_Guide \textbackslash{} \textasciicircum{} \textasciitilde{}: Cold-Frame Trials", bib_text)
+            self.assertIn("{Royal Botanic Gardens, Kew}", bib_text)
+            self.assertIn(" and ", bib_text)
+            # Zero private email leakage
+            self.assertNotIn("secret.reviewer@private-vault.test", bib_text)
+            self.assertNotIn("curator.private@example.org", bib_text)
+            self.assertNotIn("friend.email@private-vault.test", bib_text)
+            self.assertIn("[redacted-email]", bib_text)
+
+            # Verify balanced braces across entire BibTeX file
+            depth = 0
+            i = 0
+            while i < len(bib_text):
+                ch = bib_text[i]
+                if ch == "\\" and i + 1 < len(bib_text) and bib_text[i + 1] in ("{", "}"):
+                    i += 2
+                    continue
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    self.assertGreaterEqual(depth, 0)
+                i += 1
+            self.assertEqual(depth, 0)
+
+            # 2. GET /api/export/csl.json
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/export/csl.json", timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertIn("csl+json", resp.headers.get("Content-Type", "").lower())
+                self.assertIn(".csl.json", resp.headers.get("Content-Disposition", ""))
+                csl_raw = resp.read().decode("utf-8")
+
+            self.assertNotIn("secret.reviewer@private-vault.test", csl_raw)
+            self.assertNotIn("curator.private@example.org", csl_raw)
+            self.assertNotIn("friend.email@private-vault.test", csl_raw)
+            csl_items = json.loads(csl_raw)
+            self.assertIsInstance(csl_items, list)
+            self.assertEqual(len(csl_items), 5)
+            self.assertEqual(len({it["id"] for it in csl_items}), 5)
+            cacti_item = next(it for it in csl_items if "Cacti & Succulents" in it["title"])
+            self.assertEqual(cacti_item["type"], "book")
+            self.assertEqual(cacti_item["issued"], {"date-parts": [[2024]]})
+            self.assertEqual(cacti_item["ISBN"], "9780123456786")
+            self.assertEqual(cacti_item["number-of-pages"], "312")
+            self.assertEqual(cacti_item["call-number"], "SB438")
+            self.assertIn({"literal": "Royal Botanic Gardens, Kew"}, cacti_item["author"])
+            self.assertIn({"family": "Smith", "given": "John", "suffix": "Jr."}, cacti_item["author"])
+            self.assertIn("[redacted-email]", cacti_item["abstract"])
+            self.assertIn("[redacted-email]", cacti_item["note"])
+
+            # 3. Filtered query & /api/export?format=... aliases
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/export/csl.json?q=Microbes", timeout=5) as resp:
+                filt_csl = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(len(filt_csl), 1)
+            self.assertIn("Teaming with Microbes", filt_csl[0]["title"])
+
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/export?format=bibtex&q=Microbes", timeout=5) as resp:
+                filt_bib = resp.read().decode("utf-8")
+            self.assertEqual(len(re.findall(r"^@book\{", filt_bib, flags=re.MULTILINE)), 1)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # 4. Cycle 2 regressions: note_type email scrubbing, email-only first author citekey,
+        #    ampersand author bracing, and clean string-integer year/page coercion
+        edge_cat = {
+            "books": [
+                {
+                    "id": "bk_edge_1",
+                    "title": "Alpine Flora",
+                    "authors": ["alice@secret.org", "Jane Smith", "Bob & Carol"],
+                    "publication_year": "2023",
+                    "page_count": "150",
+                    "annotations": [{"note_type": "owner@secret.org", "content": "Checked note."}],
+                },
+                {
+                    "id": "bk_edge_2",
+                    "title": "Meadow Grasses",
+                    "authors": ["only.email@secret.org"],
+                    "publication_year": "2024",
+                },
+            ]
+        }
+        edge_bib = server.build_bibtex_bytes(edge_cat).decode("utf-8")
+        edge_csl_raw = server.build_csl_json_bytes(edge_cat).decode("utf-8")
+        edge_csl = json.loads(edge_csl_raw)
+
+        self.assertNotIn("owner@secret.org", edge_bib)
+        self.assertNotIn("owner@secret.org", edge_csl_raw)
+        self.assertNotIn("alice@secret.org", edge_bib)
+        self.assertNotIn("alice@secret.org", edge_csl_raw)
+        self.assertIn("@book{smith2023alpine,", edge_bib)
+        self.assertIn("@book{anon2024meadow,", edge_bib)
+        self.assertIn(r"{Bob \& Carol}", edge_bib)
+        self.assertIn("year = {2023}", edge_bib)
+        self.assertIn("pagetotal = {150}", edge_bib)
+        self.assertEqual(edge_csl[0]["id"], "smith2023alpine")
+        self.assertEqual(edge_csl[0]["issued"], {"date-parts": [[2023]]})
+        self.assertEqual(edge_csl[0]["number-of-pages"], "150")
+        self.assertNotIn("owner@secret.org", edge_csl[0]["note"])
+        self.assertEqual(edge_csl[1]["id"], "anon2024meadow")
 
 
 if __name__ == "__main__":
