@@ -308,6 +308,25 @@
       color: #ecf8f2; border: 1px solid rgba(255, 255, 255, 0.16); backdrop-filter: blur(6px);
     }
     .badge-float.ann { color: #fde68a; border-color: rgba(251, 191, 36, 0.55); }
+    .badge-float.dup {
+      color: #fecdd3; background: rgba(136, 19, 55, 0.90);
+      border-color: rgba(251, 113, 133, 0.72);
+    }
+    .dup-warning-box {
+      margin-top: 10px; padding: 10px 12px; border-radius: 8px;
+      border: 1px solid rgba(251, 113, 133, 0.45); background: var(--rose-dim);
+      color: var(--text); font-size: 0.78rem;
+    }
+    .dup-warning-box .dup-hdr {
+      font-family: var(--font-mono); font-size: 0.68rem; font-weight: 700;
+      color: var(--rose); margin-bottom: 6px; letter-spacing: 0.04em;
+    }
+    .dup-match-row {
+      display: flex; justify-content: space-between; align-items: center; gap: 8px;
+      flex-wrap: wrap; padding: 6px 8px; margin-top: 5px; border-radius: 6px;
+      background: var(--panel); border: 1px solid var(--border);
+    }
+    .chip-toggle.dup-active { border-color: var(--rose); color: var(--rose); background: var(--rose-dim); }
     .mini-strip {
       position: absolute; bottom: 8px; left: 8px; display: flex; gap: 4px;
     }
@@ -759,6 +778,7 @@
       <select id="filterSpecialty"><option value="">All Specialties</option></select>
       <select id="filterRole"><option value="">All Book Roles</option></select>
       <button class="chip-toggle" id="filterAnnotated">&#9998; Annotated Only</button>
+      <button class="chip-toggle" id="filterDuplicates" style="display:none;">&#9888; Possible Duplicates (<span id="dupCount">0</span>)</button>
       <select id="sortOrder">
         <option value="newest">Sort: Newest Cataloged</option>
         <option value="title">Sort: Title (A-Z)</option>
@@ -871,6 +891,7 @@
             <input type="text" id="isbnCustomGroup" placeholder="e.g. Woody Plants Desk">
           </div>
         </div>
+        <div id="isbnDupWarning" class="dup-warning-box" style="display:none;"></div>
         <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:14px;">
           <button class="btn btn-primary" id="btnSubmitIsbn">LOOKUP &amp; CATALOG</button>
         </div>
@@ -1083,6 +1104,7 @@
       specialty: '',
       role: '',
       annotatedOnly: false,
+      duplicatesOnly: false,
       sort: 'newest',
       activeBookId: null,
       uploadQueue: [],
@@ -1144,6 +1166,7 @@
         if (STATE.specialty && b.primary_specialty !== STATE.specialty) return false;
         if (STATE.role && b.book_role !== STATE.role) return false;
         if (STATE.annotatedOnly && !(b.annotations && b.annotations.length)) return false;
+        if (STATE.duplicatesOnly && !(b.possible_duplicates && b.possible_duplicates.length)) return false;
         if (q) {
           const hay = [
             b.title, b.subtitle, (b.authors || []).join(' '), b.isbn_13, b.isbn_10,
@@ -1219,8 +1242,15 @@
         roles.map(r => `<option value="${esc(r)}" ${STATE.role === r ? 'selected' : ''}>${esc(r)}</option>`).join('');
 
       document.getElementById('filterAnnotated').classList.toggle('active', STATE.annotatedOnly);
+      const dupBooksCount = st.possible_duplicate_books || 0;
+      const dupBtn = document.getElementById('filterDuplicates');
+      if (dupBtn) {
+        document.getElementById('dupCount').textContent = dupBooksCount;
+        dupBtn.style.display = (dupBooksCount > 0 || STATE.duplicatesOnly) ? 'inline-flex' : 'none';
+        dupBtn.classList.toggle('dup-active', STATE.duplicatesOnly);
+      }
       document.getElementById('btnClearFilters').style.display =
-        (STATE.search || STATE.specialty || STATE.role || STATE.annotatedOnly) ? 'inline-flex' : 'none';
+        (STATE.search || STATE.specialty || STATE.role || STATE.annotatedOnly || STATE.duplicatesOnly) ? 'inline-flex' : 'none';
     }
 
     function renderStats() {
@@ -1403,6 +1433,8 @@
         const phCount = (b.photos || []).length;
         const annCount = (b.annotations || []).length;
         const pairCount = (b.pairings || []).length;
+        const dupList = b.possible_duplicates || [];
+        const dupTip = dupList.length ? `Possible duplicate of: ${dupList.map(d => `${d.title} (${d.reason})`).join('; ')}` : '';
         const pinnedAnn = (b.annotations || [])[0];
         const extras = (b.photos || []).slice(0, 4);
         return `
@@ -1412,7 +1444,10 @@
                 : `<div class="cover-placeholder"><span>&#127807;</span><span>${esc(b.title)}</span></div>`}
               <div class="cover-badges">
                 <span class="badge-float">${phCount || 0} PHOTO${phCount === 1 ? '' : 'S'}</span>
-                ${annCount ? `<span class="badge-float ann">&#9998; ${annCount} NOTE${annCount === 1 ? '' : 'S'}</span>` : ''}
+                <div style="display:flex;gap:4px;flex-wrap:wrap;justify-content:flex-end;">
+                  ${dupList.length ? `<span class="badge-float dup" title="${esc(dupTip)}">&#9888; DUP</span>` : ''}
+                  ${annCount ? `<span class="badge-float ann">&#9998; ${annCount} NOTE${annCount === 1 ? '' : 'S'}</span>` : ''}
+                </div>
               </div>
               ${phCount > 1 ? `<div class="mini-strip">${extras.map(p => `<img src="${esc(p.thumb_url)}" alt="">`).join('')}</div>` : ''}
             </div>
@@ -1569,7 +1604,7 @@
                   <tr>
                     <td>${cov ? `<img class="t-thumb" src="${esc(cov)}" onclick="openBookDetail('${b.id}')">` : '&mdash;'}</td>
                     <td>
-                      <div class="t-title" onclick="openBookDetail('${b.id}')">${esc(b.title)}</div>
+                      <div class="t-title" onclick="openBookDetail('${b.id}')">${esc(b.title)} ${(b.possible_duplicates || []).length ? `<span class="pill rose" style="font-size:0.60rem;padding:2px 6px;margin-left:4px;" title="Possible duplicate detected">&#9888; DUP</span>` : ''}</div>
                       ${b.subtitle ? `<div style="font-size:0.70rem;color:var(--muted);">${esc(b.subtitle)}</div>` : ''}
                     </td>
                     <td>${esc((b.authors || []).join(', ') || '—')}</td>
@@ -1625,6 +1660,7 @@
               <div class="dossier-pills">
                 <span class="pill ok">${esc(b.primary_specialty)}</span>
                 <span class="pill cyan">${esc(b.book_role)}</span>
+                ${(b.possible_duplicates || []).length ? `<span class="pill rose">&#9888; POSSIBLE DUPLICATE (${b.possible_duplicates.length})</span>` : ''}
                 ${b.binding_format ? `<span class="pill">${esc(b.binding_format)}</span>` : ''}
                 ${b.physical_condition ? `<span class="pill">${esc(b.physical_condition)}</span>` : ''}
                 ${(b.plant_taxa || []).map(t => `<span class="pill gold">${esc(t)}</span>`).join('')}
@@ -1715,6 +1751,25 @@
               ${b.lc_classification ? `<span class="pill">LC: ${esc(b.lc_classification)}</span>` : ''}
               ${b.custom_group ? `<span class="pill gold">Shelf: ${esc(b.custom_group)}</span>` : ''}
             </div>
+
+            ${(b.possible_duplicates || []).length ? `
+              <div class="dup-warning-box" id="detailDupWarning">
+                <div class="dup-hdr">&#9888; POSSIBLE DUPLICATE DETECTED (${b.possible_duplicates.length})</div>
+                <div>This volume closely matches existing catalog record(s) by ISBN or fuzzy title similarity:</div>
+                ${b.possible_duplicates.map(d => `
+                  <div class="dup-match-row">
+                    <div>
+                      <strong>${esc(d.title)}</strong>${d.publication_year ? ` (${d.publication_year})` : ''}
+                      <div class="mono" style="font-size:0.65rem;color:var(--muted);">${esc(d.reason)}${d.isbn_13 ? ` • ISBN ${esc(d.isbn_13)}` : ''}</div>
+                    </div>
+                    <div style="display:flex;gap:5px;">
+                      <button class="btn btn-sm" onclick="openBookDetail('${esc(d.book_id)}')">INSPECT</button>
+                      <button class="btn btn-sm btn-rose" onclick="mergeDuplicateBook('${esc(b.id)}','${esc(d.book_id)}')">MERGE INTO THIS</button>
+                    </div>
+                  </div>
+                `).join('')}
+              </div>
+            ` : ''}
 
             <!-- Default Description (preserved cleanly) -->
             <div style="border:1px solid var(--border);border-radius:8px;background:var(--panel-soft);padding:12px;margin-top:8px;">
@@ -2145,11 +2200,59 @@
       document.getElementById('btnSubmitPhotos').disabled = STATE.uploadQueue.length === 0;
     }
 
+    async function mergeDuplicateBook(targetId, srcId) {
+      if (!srcId || srcId === targetId) return;
+      if (!confirm('Merge all photos & annotations from the matching duplicate into this volume? (A pre-merge snapshot will be saved first.)')) return;
+      try {
+        const res = await api(`/api/books/${targetId}/merge`, { method: 'POST', body: JSON.stringify({ source_book_id: srcId }) });
+        STATE.data = res.bootstrap;
+        renderAll();
+        openBookDetail(targetId);
+        showToast('Duplicate volumes merged safely', 'ok');
+      } catch (e) { showToast(e.message, 'err'); }
+    }
+
+    let _isbnDupTimer = null;
+    async function checkIsbnDuplicateLive(q) {
+      const box = document.getElementById('isbnDupWarning');
+      if (!box) return;
+      const clean = (q || '').trim();
+      if (clean.length < 4) {
+        box.style.display = 'none';
+        box.innerHTML = '';
+        return;
+      }
+      try {
+        const res = await api(`/api/books/duplicates?q=${encodeURIComponent(clean)}`);
+        if (!res.has_duplicates || !res.matches?.length) {
+          box.style.display = 'none';
+          box.innerHTML = '';
+          return;
+        }
+        box.innerHTML = `
+          <div class="dup-hdr">&#9888; POSSIBLE DUPLICATE ALREADY IN VAULT (${res.matches.length})</div>
+          ${res.matches.slice(0, 3).map(m => `
+            <div class="dup-match-row">
+              <div>
+                <strong>${esc(m.title)}</strong>${m.publication_year ? ` (${m.publication_year})` : ''}
+                <div class="mono" style="font-size:0.65rem;color:var(--muted);">${esc(m.reason)}${m.isbn_13 ? ` • ISBN ${esc(m.isbn_13)}` : ''}</div>
+              </div>
+              <button type="button" class="btn btn-sm" onclick="closeModal('addModal'); openBookDetail('${esc(m.book_id)}')">INSPECT</button>
+            </div>
+          `).join('')}
+        `;
+        box.style.display = 'block';
+      } catch (_) {
+        box.style.display = 'none';
+      }
+    }
+
     function clearFilters() {
       STATE.search = '';
       STATE.specialty = '';
       STATE.role = '';
       STATE.annotatedOnly = false;
+      STATE.duplicatesOnly = false;
       document.getElementById('searchInput').value = '';
       renderAll();
     }
@@ -2598,7 +2701,13 @@
         STATE.uploadQueue = [];
         closeModal('addModal');
         renderAll();
-        showToast(`Trimmed, aligned & cataloged ${res.created.length} volume(s)!`, 'ok');
+        const dupHits = (res.created || []).reduce((acc, c) => acc + ((c.duplicate_warnings || []).length > 0 ? 1 : 0), 0);
+        showToast(
+          dupHits
+            ? `Cataloged ${res.created.length} volume(s) — ⚠ ${dupHits} possible duplicate(s) flagged!`
+            : `Trimmed, aligned & cataloged ${res.created.length} volume(s)!`,
+          dupHits ? 'err' : 'ok'
+        );
       } catch (e) {
         showToast(e.message, 'err');
       } finally {
@@ -2622,7 +2731,13 @@
         document.getElementById('isbnQueryInput').value = '';
         closeModal('addModal');
         renderAll();
-        showToast(`Cataloged '${res.created.title}'`, 'ok');
+        const hasDup = (res.created?.duplicate_warnings || []).length > 0;
+        showToast(
+          hasDup
+            ? `Cataloged '${res.created.title}' — ⚠ possible duplicate detected!`
+            : `Cataloged '${res.created.title}'`,
+          hasDup ? 'err' : 'ok'
+        );
       } catch (e) {
         showToast(e.message, 'err');
       } finally {
@@ -2705,7 +2820,13 @@
     document.getElementById('searchInput').addEventListener('input', e => { STATE.search = e.target.value; renderViewport(); renderHUD(); });
     document.getElementById('filterSpecialty').addEventListener('change', e => { STATE.specialty = e.target.value; renderAll(); });
     document.getElementById('filterRole').addEventListener('change', e => { STATE.role = e.target.value; renderAll(); });
+    document.getElementById('isbnQueryInput')?.addEventListener('input', e => {
+      clearTimeout(_isbnDupTimer);
+      const v = e.target.value;
+      _isbnDupTimer = setTimeout(() => checkIsbnDuplicateLive(v), 280);
+    });
     document.getElementById('filterAnnotated').addEventListener('click', () => { STATE.annotatedOnly = !STATE.annotatedOnly; renderAll(); });
+    document.getElementById('filterDuplicates')?.addEventListener('click', () => { STATE.duplicatesOnly = !STATE.duplicatesOnly; renderAll(); });
     document.getElementById('sortOrder').addEventListener('change', e => { STATE.sort = e.target.value; renderViewport(); });
     document.getElementById('btnClearFilters').addEventListener('click', clearFilters);
 

@@ -303,6 +303,15 @@
     .job-badge.ok { background: var(--emerald-dim); color: var(--emerald); }
     .job-badge.run { background: var(--gold-dim); color: var(--gold); }
     .job-badge.err { background: var(--rose-dim); color: var(--rose); }
+    .job-badge.warn { background: var(--rose-dim); color: var(--rose); border: 1px solid rgba(190, 18, 60, 0.35); }
+    .recovery-banner {
+      display: none; border: 1px solid var(--gold); background: var(--gold-dim);
+      border-radius: 10px; padding: 10px 12px; gap: 8px; align-items: center; justify-content: space-between; flex-wrap: wrap;
+      font-size: 0.76rem; color: var(--text);
+    }
+    .recovery-banner.show { display: flex; }
+    .recovery-banner.offline { border-color: var(--rose); background: var(--rose-dim); }
+    .queue-acts { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
 
     .toast {
       position: fixed; bottom: calc(16px + env(safe-area-inset-bottom)); left: 50%;
@@ -339,6 +348,13 @@
       <span style="font-family:var(--mono);font-size:0.70rem;font-weight:800;color:var(--gold);">PIN REQUIRED:</span>
       <input type="password" id="snapPinInput" placeholder="Enter Quick-Snap PIN" autocomplete="off">
       <button type="button" class="btn btn-primary btn-sm" id="btnSavePin">UNLOCK</button>
+    </div>
+
+    <div class="recovery-banner" id="recoveryBanner" role="status" aria-live="polite">
+      <span id="recoveryBannerMsg">Pending uploads recovered from previous session.</span>
+      <div style="display:flex;gap:6px;">
+        <button type="button" class="btn btn-primary btn-sm" id="btnResumeRecovered">RESUME QUEUE</button>
+      </div>
     </div>
 
     <section class="card opts-grid">
@@ -443,7 +459,11 @@
     <section class="card">
       <div class="queue-hdr">
         <span id="queueTitle">UPLOAD QUEUE &amp; CATALOGED (0)</span>
-        <span id="queueSub" style="color:var(--emerald);">READY</span>
+        <div class="queue-acts">
+          <button type="button" class="btn btn-rose btn-sm" id="btnRetryAllFailed" style="display:none;padding:3px 8px;">RETRY FAILED</button>
+          <button type="button" class="btn btn-sm" id="btnClearDoneJobs" style="display:none;padding:3px 8px;">CLEAR DONE</button>
+          <span id="queueSub" style="color:var(--emerald);">READY</span>
+        </div>
       </div>
       <div class="queue-list" id="queueList">
         <div style="font-size:0.78rem;color:var(--muted);">
@@ -472,7 +492,182 @@
       torchOn: false,
       lastDetectedIsbn: '',
       barcodeTimer: null,
+      online: navigator.onLine !== false,
     };
+
+    const MAX_AUTO_RETRIES = 3;
+    const UPLOAD_TIMEOUT_MS = 45000;
+    const IDB_NAME = 'pbc_snap_queue_v1';
+    const IDB_STORE = 'jobs';
+
+    function makeClientJobId() {
+      const rand = (window.crypto && crypto.getRandomValues)
+        ? Array.from(crypto.getRandomValues(new Uint8Array(6)), b => b.toString(16).padStart(2, '0')).join('')
+        : Math.random().toString(16).slice(2, 14);
+      return `cjob_${Date.now()}_${rand}`;
+    }
+
+    function openQueueDb() {
+      return new Promise((resolve, reject) => {
+        if (!('indexedDB' in window)) return resolve(null);
+        const req = indexedDB.open(IDB_NAME, 1);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if (!db.objectStoreNames.contains(IDB_STORE)) {
+            db.createObjectStore(IDB_STORE, { keyPath: 'id' });
+          }
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => resolve(null);
+      });
+    }
+
+    async function persistJobRecord(job) {
+      let db = null;
+      try {
+        db = await openQueueDb();
+        if (!db) return;
+        await new Promise((resolve) => {
+          const tx = db.transaction(IDB_STORE, 'readwrite');
+          const store = tx.objectStore(IDB_STORE);
+          if (job.status === 'done') {
+            store.delete(job.id);
+          } else {
+            store.put({
+              id: job.id,
+              client_job_id: job.client_job_id,
+              kind: job.kind,
+              query: job.query || '',
+              images: job.images || [],
+              preview: job.preview || '',
+              group_mode: job.group_mode || 'single_book',
+              custom_group: job.custom_group || '',
+              auto_align: job.auto_align !== false,
+              status: job.status === 'uploading' || job.status === 'retrying' ? 'queued' : job.status,
+              attempts: job.attempts || 0,
+              error: job.error || '',
+              created_at_ms: job.created_at_ms || Date.now(),
+            });
+          }
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => resolve();
+          tx.onabort = () => resolve();
+        });
+      } catch (_) {} finally {
+        if (db) { try { db.close(); } catch (_) {} }
+      }
+    }
+
+    async function deletePersistedJob(jobId) {
+      let db = null;
+      try {
+        db = await openQueueDb();
+        if (!db) return;
+        await new Promise((resolve) => {
+          const tx = db.transaction(IDB_STORE, 'readwrite');
+          tx.objectStore(IDB_STORE).delete(jobId);
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => resolve();
+          tx.onabort = () => resolve();
+        });
+      } catch (_) {} finally {
+        if (db) { try { db.close(); } catch (_) {} }
+      }
+    }
+
+    async function restorePersistedJobs() {
+      try {
+        const db = await openQueueDb();
+        if (!db) return;
+        const saved = await new Promise((resolve) => {
+          const tx = db.transaction(IDB_STORE, 'readonly');
+          const req = tx.objectStore(IDB_STORE).getAll();
+          req.onsuccess = () => resolve(req.result || []);
+          req.onerror = () => resolve([]);
+        });
+        db.close();
+        if (!saved.length) return;
+        saved.sort((a, b) => (b.created_at_ms || 0) - (a.created_at_ms || 0));
+        let restoredCount = 0;
+        for (const rec of saved) {
+          if (SNAP_STATE.jobs.some(j => j.id === rec.id)) continue;
+          SNAP_STATE.jobs.push({
+            ...rec,
+            client_job_id: rec.client_job_id || makeClientJobId(),
+            status: rec.status === 'error' ? 'error' : 'queued',
+            created: [],
+            recovered: true,
+          });
+          restoredCount += 1;
+        }
+        if (restoredCount > 0) {
+          renderJobs();
+          updateRecoveryBanner(`Recovered ${restoredCount} unfinished upload job(s) from your previous session.`);
+          if (SNAP_STATE.online) pumpQueue();
+        }
+      } catch (_) {}
+    }
+
+    function updateRecoveryBanner(customMsg = '') {
+      const banner = document.getElementById('recoveryBanner');
+      const msgEl = document.getElementById('recoveryBannerMsg');
+      if (!banner || !msgEl) return;
+      const pending = SNAP_STATE.jobs.filter(j => j.status === 'queued' || j.status === 'retrying').length;
+      const failed = SNAP_STATE.jobs.filter(j => j.status === 'error').length;
+      if (!SNAP_STATE.online) {
+        banner.classList.add('show', 'offline');
+        msgEl.textContent = `Offline — ${pending + failed} upload(s) saved safely on device. Will auto-resume when back online.`;
+        return;
+      }
+      banner.classList.remove('offline');
+      if (customMsg && (pending > 0 || failed > 0)) {
+        msgEl.textContent = customMsg;
+        banner.classList.add('show');
+      } else if (failed > 0) {
+        msgEl.textContent = `${failed} upload batch(es) need retry — payloads preserved safely on device.`;
+        banner.classList.add('show');
+      } else {
+        banner.classList.remove('show');
+      }
+    }
+
+    async function fetchWithTimeout(url, opts = {}, timeoutMs = UPLOAD_TIMEOUT_MS) {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+      try {
+        return await fetch(url, { ...opts, signal: ctrl.signal });
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    function isRetryableUploadFailure(status, err) {
+      if (err && err.name === 'AbortError') return true;
+      if (!status || status === 0) return true; // network/socket drop
+      return status === 408 || status === 429 || status >= 500;
+    }
+
+    function backoffDelayMs(attempt) {
+      const base = [1500, 3500, 7500][Math.min(attempt - 1, 2)] || 7500;
+      return base + Math.floor(Math.random() * 450);
+    }
+
+    async function checkServerReceipt(clientJobId) {
+      if (!clientJobId) return null;
+      try {
+        const hdrs = SNAP_STATE.pin ? { 'X-Snap-Pin': SNAP_STATE.pin } : {};
+        const r = await fetchWithTimeout(
+          `/api/snap/receipt?client_job_id=${encodeURIComponent(clientJobId)}`,
+          { cache: 'no-store', headers: hdrs },
+          8000
+        );
+        if (!r.ok) return null;
+        const d = await r.json();
+        return (d && d.found && d.receipt) ? d.receipt : null;
+      } catch (_) {
+        return null;
+      }
+    }
 
     function esc(s) {
       return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -494,14 +689,25 @@
     }
 
     function updateVaultLabel() {
-      const busy = SNAP_STATE.jobs.filter(j => j.status === 'queued' || j.status === 'uploading').length;
+      const busy = SNAP_STATE.jobs.filter(j => j.status === 'queued' || j.status === 'uploading' || j.status === 'retrying').length;
+      const failed = SNAP_STATE.jobs.filter(j => j.status === 'error').length;
+      const done = SNAP_STATE.jobs.filter(j => j.status === 'done').length;
       const dot = document.getElementById('snapStatusDot');
-      dot.classList.toggle('busy', busy > 0);
+      dot.classList.toggle('busy', busy > 0 || !SNAP_STATE.online);
       const paired = SNAP_SID ? ' • Paired' : '';
       document.getElementById('snapVaultLabel').textContent =
         `${SNAP_STATE.collectionName} • ${SNAP_STATE.totalBooks} vols${paired}`;
-      document.getElementById('queueSub').textContent =
-        busy > 0 ? `PROCESSING ${busy}...` : 'READY';
+      if (!SNAP_STATE.online) {
+        document.getElementById('queueSub').textContent = `OFFLINE (${busy + failed} SAVED)`;
+      } else {
+        document.getElementById('queueSub').textContent =
+          busy > 0 ? `PROCESSING ${busy}...` : (failed > 0 ? `${failed} FAILED` : 'READY');
+      }
+      const btnRetryAll = document.getElementById('btnRetryAllFailed');
+      if (btnRetryAll) btnRetryAll.style.display = failed > 0 ? 'inline-flex' : 'none';
+      const btnClearDone = document.getElementById('btnClearDoneJobs');
+      if (btnClearDone) btnClearDone.style.display = done > 0 ? 'inline-flex' : 'none';
+      updateRecoveryBanner();
     }
 
     function detectPhoneLabel() {
@@ -514,7 +720,7 @@
 
     async function sendHeartbeat() {
       if (!SNAP_SID) return;
-      const busy = SNAP_STATE.jobs.filter(j => j.status === 'queued' || j.status === 'uploading').length;
+      const busy = SNAP_STATE.jobs.filter(j => j.status === 'queued' || j.status === 'uploading' || j.status === 'retrying').length;
       try {
         await fetch('/api/snap/heartbeat', {
           method: 'POST',
@@ -614,6 +820,7 @@
     function enqueuePhotoJob(images, groupMode) {
       const job = {
         id: 'job_' + Date.now() + '_' + Math.random().toString(16).slice(2, 6),
+        client_job_id: makeClientJobId(),
         kind: 'photos',
         images,
         preview: images[0]?.data_url || '',
@@ -621,10 +828,13 @@
         custom_group: document.getElementById('snapGroupInput').value.trim(),
         auto_align: document.getElementById('snapAutoAlign').checked,
         status: 'queued',
+        attempts: 0,
         error: '',
         created: [],
+        created_at_ms: Date.now(),
       };
       SNAP_STATE.jobs.unshift(job);
+      persistJobRecord(job);
       renderJobs();
       pumpQueue();
     }
@@ -632,15 +842,19 @@
     function enqueueIsbnJob(query) {
       const job = {
         id: 'job_' + Date.now() + '_' + Math.random().toString(16).slice(2, 6),
+        client_job_id: makeClientJobId(),
         kind: 'isbn',
         query,
         preview: '',
         custom_group: document.getElementById('snapGroupInput').value.trim(),
         status: 'queued',
+        attempts: 0,
         error: '',
         created: [],
+        created_at_ms: Date.now(),
       };
       SNAP_STATE.jobs.unshift(job);
+      persistJobRecord(job);
       renderJobs();
       pumpQueue();
     }
@@ -649,27 +863,82 @@
       const j = SNAP_STATE.jobs.find(x => x.id === jobId);
       if (!j) return;
       j.status = 'queued';
+      j.attempts = 0;
       j.error = '';
+      persistJobRecord(j);
       renderJobs();
       pumpQueue();
     };
 
+    window.removeFailedJob = function(jobId) {
+      const idx = SNAP_STATE.jobs.findIndex(x => x.id === jobId);
+      if (idx === -1) return;
+      SNAP_STATE.jobs.splice(idx, 1);
+      deletePersistedJob(jobId);
+      renderJobs();
+      updateVaultLabel();
+    };
+
+    function retryAllFailedJobs() {
+      let count = 0;
+      for (const j of SNAP_STATE.jobs) {
+        if (j.status === 'error') {
+          j.status = 'queued';
+          j.attempts = 0;
+          j.error = '';
+          persistJobRecord(j);
+          count += 1;
+        }
+      }
+      if (count > 0) {
+        renderJobs();
+        showToast(`Retrying ${count} failed upload job(s)...`, 'ok');
+        pumpQueue();
+      }
+    }
+
     async function pumpQueue() {
       if (SNAP_STATE.workerRunning) return;
+      if (!SNAP_STATE.online) {
+        updateVaultLabel();
+        return;
+      }
       SNAP_STATE.workerRunning = true;
       updateVaultLabel();
       sendHeartbeat();
       try {
         while (true) {
+          if (!SNAP_STATE.online) break;
           const next = [...SNAP_STATE.jobs].reverse().find(j => j.status === 'queued');
           if (!next) break;
           next.status = 'uploading';
+          next.attempts = (next.attempts || 0) + 1;
           renderJobs();
           updateVaultLabel();
           sendHeartbeat();
+          let httpStatus = 0;
           try {
+            // On retries or recovered jobs, check if server already persisted this client_job_id before re-uploading payloads
+            if (next.attempts > 1 || next.recovered) {
+              const receipt = await checkServerReceipt(next.client_job_id);
+              if (receipt && receipt.ok) {
+                next.created = next.kind === 'isbn'
+                  ? (receipt.created ? [receipt.created] : [])
+                  : (receipt.created || []);
+                next.images = [];
+                next.status = 'done';
+                next.recovered = false;
+                await persistJobRecord(next);
+                SNAP_STATE.totalBooks += next.created.length;
+                renderJobs();
+                updateVaultLabel();
+                sendHeartbeat();
+                continue;
+              }
+            }
+
             if (next.kind === 'isbn') {
-              const r = await fetch('/api/books/isbn', {
+              const r = await fetchWithTimeout('/api/books/isbn', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
@@ -677,15 +946,17 @@
                   custom_group: next.custom_group,
                   source_type: 'mobile_snap',
                   snap_session_id: SNAP_SID,
+                  client_job_id: next.client_job_id,
                   pin: SNAP_STATE.pin,
                   compact: true,
                 }),
-              });
-              const d = await r.json();
+              }, UPLOAD_TIMEOUT_MS);
+              httpStatus = r.status;
+              const d = await r.json().catch(() => ({ ok: false, error: `HTTP ${r.status}` }));
               if (!r.ok || !d.ok) throw new Error(d.error || `HTTP ${r.status}`);
               next.created = [d.created];
             } else {
-              const r = await fetch('/api/books/upload', {
+              const r = await fetchWithTimeout('/api/books/upload', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
@@ -695,24 +966,45 @@
                   auto_align: next.auto_align,
                   source_type: 'mobile_snap',
                   snap_session_id: SNAP_SID,
+                  client_job_id: next.client_job_id,
                   pin: SNAP_STATE.pin,
                   compact: true,
                 }),
-              });
-              const d = await r.json();
+              }, UPLOAD_TIMEOUT_MS);
+              httpStatus = r.status;
+              const d = await r.json().catch(() => ({ ok: false, error: `HTTP ${r.status}` }));
               if (!r.ok || !d.ok) throw new Error(d.error || `HTTP ${r.status}`);
               next.created = d.created || [];
               // Free large base64 payload from RAM once persisted on server
               next.images = [];
             }
             next.status = 'done';
+            next.recovered = false;
+            await persistJobRecord(next);
             SNAP_STATE.totalBooks += next.created.length;
             if (navigator.vibrate) navigator.vibrate([16, 40, 16]);
           } catch (err) {
-            next.status = 'error';
-            next.error = err.message || 'Upload failed';
-            if (String(next.error).toLowerCase().includes('pin')) {
+            const msg = err?.name === 'AbortError' ? 'Upload timed out' : (err?.message || 'Upload failed');
+            if (httpStatus === 403 || String(msg).toLowerCase().includes('pin')) {
               document.getElementById('pinBanner').classList.add('show');
+              next.status = 'error';
+              next.error = msg;
+              await persistJobRecord(next);
+            } else if (isRetryableUploadFailure(httpStatus, err) && next.attempts <= MAX_AUTO_RETRIES) {
+              const delay = backoffDelayMs(next.attempts);
+              next.status = 'retrying';
+              next.error = `${msg} — auto-retrying (${next.attempts}/${MAX_AUTO_RETRIES}) in ${(delay / 1000).toFixed(1)}s...`;
+              await persistJobRecord(next);
+              renderJobs();
+              updateVaultLabel();
+              await new Promise(resolve => setTimeout(resolve, delay));
+              if (next.status === 'retrying') {
+                next.status = 'queued';
+              }
+            } else {
+              next.status = 'error';
+              next.error = msg;
+              await persistJobRecord(next);
             }
           }
           renderJobs();
@@ -741,30 +1033,36 @@
             const thumb = b.thumb_url || j.preview;
             const authors = Array.isArray(b.authors) && b.authors.length ? b.authors.slice(0, 2).join(', ') : '';
             const bits = [authors, b.primary_specialty, b.isbn_13 ? `ISBN ${b.isbn_13}` : ''].filter(Boolean).join(' • ');
+            const dups = Array.isArray(b.duplicate_warnings) ? b.duplicate_warnings : [];
+            const dupNote = dups.length ? `⚠ Matches existing: ${dups[0].title} (${dups[0].reason})` : '';
             cards.push(`
               <div class="job-item">
                 ${thumb ? `<img class="job-thumb" src="${esc(thumb)}" alt="">` : `<div class="job-thumb" style="display:flex;align-items:center;justify-content:center;">&#128218;</div>`}
                 <div class="job-body">
                   <div class="job-title">${esc(b.title || 'Cataloged Volume')}</div>
                   <div class="job-meta">${esc(bits || 'Saved & aligned')}</div>
+                  ${dupNote ? `<div class="job-meta" style="color:var(--rose);font-weight:700;">${esc(dupNote)}</div>` : ''}
                 </div>
-                <span class="job-badge ok">SAVED</span>
+                ${dups.length ? `<span class="job-badge warn">DUP?</span>` : `<span class="job-badge ok">SAVED</span>`}
               </div>
             `);
           }
         } else {
+          const safeJobId = esc(j.id);
           const badge = j.status === 'error'
-            ? `<button type="button" class="btn btn-rose btn-sm" onclick="retryJob('${j.id}')">RETRY</button>`
-            : `<span class="job-badge run">${j.status === 'uploading' ? 'SCANNING' : 'QUEUED'}</span>`;
+            ? `<div style="display:flex;gap:5px;flex-shrink:0;"><button type="button" class="btn btn-rose btn-sm" onclick="retryJob('${safeJobId}')">RETRY</button><button type="button" class="btn btn-sm" onclick="removeFailedJob('${safeJobId}')" title="Discard failed job">&times;</button></div>`
+            : `<span class="job-badge run">${j.status === 'uploading' ? 'SCANNING' : (j.status === 'retrying' ? `RETRY ${j.attempts}/${MAX_AUTO_RETRIES}` : 'QUEUED')}</span>`;
           const title = j.kind === 'isbn'
             ? `ISBN Lookup: ${j.query}`
             : `Book Batch (${j.images.length || 1} photo${(j.images.length || 1) === 1 ? '' : 's'})`;
           const sub = j.status === 'error'
             ? `Error: ${j.error}`
-            : (j.status === 'uploading' ? 'Trimming background, squaring cover & extracting ISBN...' : 'Waiting in background queue...');
+            : (j.status === 'retrying'
+              ? j.error
+              : (j.status === 'uploading' ? 'Trimming background, squaring cover & extracting ISBN...' : 'Waiting in background queue...'));
           cards.push(`
             <div class="job-item">
-              ${j.preview ? `<img class="job-thumb" src="${j.preview}" alt="">` : `<div class="job-thumb" style="display:flex;align-items:center;justify-content:center;">&#128247;</div>`}
+              ${j.preview ? `<img class="job-thumb" src="${esc(j.preview)}" alt="">` : `<div class="job-thumb" style="display:flex;align-items:center;justify-content:center;">&#128247;</div>`}
               <div class="job-body">
                 <div class="job-title">${esc(title)}</div>
                 <div class="job-meta">${esc(sub)}</div>
@@ -967,9 +1265,18 @@
       const mode = document.getElementById('rollGroupMode').value;
       showToast(`Preparing ${files.length} photo(s) from Camera Roll...`, 'ok');
       const encoded = [];
+      let skipped = 0;
       for (const f of files) {
-        const dataUrl = await fileToJpegDataUrl(f);
-        encoded.push({ filename: f.name, data_url: dataUrl });
+        try {
+          const dataUrl = await fileToJpegDataUrl(f);
+          encoded.push({ filename: f.name, data_url: dataUrl });
+        } catch (_) {
+          skipped += 1;
+        }
+      }
+      if (!encoded.length) {
+        showToast('Could not read any selected photo files', 'err');
+        return;
       }
       if (mode === 'single_book') {
         enqueuePhotoJob(encoded.slice(0, 20), 'single_book');
@@ -981,7 +1288,12 @@
           enqueuePhotoJob(encoded.slice(i, i + 4), 'auto');
         }
       }
-      showToast(`Queued ${files.length} photo(s) for background cataloging!`, 'ok');
+      showToast(
+        skipped
+          ? `Queued ${encoded.length} photo(s) (${skipped} unreadable skipped)`
+          : `Queued ${encoded.length} photo(s) for background cataloging!`,
+        'ok'
+      );
     });
 
     document.getElementById('snapIsbnForm').addEventListener('submit', (e) => {
@@ -994,11 +1306,42 @@
       showToast(`Queued ISBN lookup for "${q}"`, 'ok');
     });
 
+    document.getElementById('btnRetryAllFailed').addEventListener('click', retryAllFailedJobs);
+    document.getElementById('btnResumeRecovered').addEventListener('click', () => {
+      retryAllFailedJobs();
+      pumpQueue();
+    });
+    document.getElementById('btnClearDoneJobs').addEventListener('click', () => {
+      SNAP_STATE.jobs = SNAP_STATE.jobs.filter(j => j.status !== 'done');
+      renderJobs();
+      updateVaultLabel();
+    });
+
+    window.addEventListener('online', () => {
+      SNAP_STATE.online = true;
+      showToast('Back online — resuming saved upload queue!', 'ok');
+      updateVaultLabel();
+      pumpQueue();
+    });
+    window.addEventListener('offline', () => {
+      SNAP_STATE.online = false;
+      showToast('Connection lost — pending batches saved safely on device', 'err');
+      updateVaultLabel();
+    });
+    window.addEventListener('beforeunload', (e) => {
+      const pending = SNAP_STATE.jobs.some(j => j.status === 'queued' || j.status === 'uploading' || j.status === 'retrying');
+      if (pending) {
+        e.preventDefault();
+        e.returnValue = '';
+      }
+    });
+
     window.addEventListener('pagehide', stopCamera);
     applyTheme();
     renderStaged();
     renderJobs();
     loadSnapInfo();
+    restorePersistedJobs();
     if (SNAP_SID) setInterval(sendHeartbeat, 15000);
   </script>
 </body>

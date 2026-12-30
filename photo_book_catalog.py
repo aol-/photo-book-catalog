@@ -33,8 +33,10 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import csv
 import datetime as dt
+import difflib
 import hashlib
 import hmac
 import html as html_mod
@@ -53,6 +55,7 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -62,8 +65,10 @@ from collections import Counter, defaultdict
 from email.message import EmailMessage
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 from xml.sax.saxutils import escape as xml_escape
+
+VERSION = "1.5.0"
 
 
 # ---------------------------------------------------------------------------
@@ -224,15 +229,45 @@ def make_id(prefix: str) -> str:
 # Database Layer (SQLite WAL)
 # ---------------------------------------------------------------------------
 
-def get_db() -> sqlite3.Connection:
+def get_db(read_only: bool = False) -> sqlite3.Connection:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(db_path()), timeout=15.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL;")
-    conn.execute("PRAGMA synchronous=FULL;")
-    conn.execute("PRAGMA foreign_keys=ON;")
+    # Set busy_timeout FIRST before any PRAGMA or statement so concurrent WAL access waits cleanly.
     conn.execute("PRAGMA busy_timeout=15000;")
+    conn.execute("PRAGMA foreign_keys=ON;")
+    conn.execute("PRAGMA temp_store=MEMORY;")
+    conn.execute("PRAGMA cache_size=-8000;")
+    if not read_only:
+        conn.execute("PRAGMA synchronous=NORMAL;")
     return conn
+
+
+@contextlib.contextmanager
+def db_write_transaction(retries: int = 4) -> Iterator[sqlite3.Connection]:
+    """Acquire DB_LOCK and run a BEGIN IMMEDIATE WAL write transaction with transient-lock retry."""
+    with DB_LOCK:
+        conn = get_db()
+        try:
+            for attempt in range(max(1, retries)):
+                try:
+                    conn.execute("BEGIN IMMEDIATE;")
+                    break
+                except sqlite3.OperationalError as exc:
+                    if "locked" in str(exc).lower() and attempt + 1 < retries:
+                        time.sleep(0.05 * (attempt + 1))
+                        continue
+                    raise
+            yield conn
+            conn.commit()
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            raise
+        finally:
+            conn.close()
 
 
 def init_db() -> None:
@@ -242,6 +277,9 @@ def init_db() -> None:
     with DB_LOCK:
         conn = get_db()
         try:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA wal_autocheckpoint=1000;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS books (
@@ -278,6 +316,11 @@ def init_db() -> None:
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
+                CREATE INDEX IF NOT EXISTS idx_books_created ON books(created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_books_isbn13 ON books(isbn_13) WHERE isbn_13 != '';
+                CREATE INDEX IF NOT EXISTS idx_books_isbn10 ON books(isbn_10) WHERE isbn_10 != '';
+                CREATE INDEX IF NOT EXISTS idx_books_title_nocase ON books(title COLLATE NOCASE);
+                CREATE INDEX IF NOT EXISTS idx_books_specialty_role ON books(primary_specialty, book_role);
 
                 CREATE TABLE IF NOT EXISTS book_photos (
                     id TEXT PRIMARY KEY,
@@ -296,6 +339,7 @@ def init_db() -> None:
                     created_at TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_book_photos_book ON book_photos(book_id, sort_order);
+                CREATE INDEX IF NOT EXISTS idx_book_photos_sha256 ON book_photos(sha256) WHERE sha256 != '';
 
                 CREATE TABLE IF NOT EXISTS book_annotations (
                     id TEXT PRIMARY KEY,
@@ -308,6 +352,7 @@ def init_db() -> None:
                     updated_at TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_book_annotations_book ON book_annotations(book_id, created_at);
+                CREATE INDEX IF NOT EXISTS idx_book_annotations_pinned ON book_annotations(book_id, is_pinned DESC, created_at DESC);
 
                 CREATE TABLE IF NOT EXISTS book_pairings (
                     id TEXT PRIMARY KEY,
@@ -322,6 +367,7 @@ def init_db() -> None:
                 );
                 CREATE INDEX IF NOT EXISTS idx_pairings_a ON book_pairings(book_a_id);
                 CREATE INDEX IF NOT EXISTS idx_pairings_b ON book_pairings(book_b_id);
+                CREATE INDEX IF NOT EXISTS idx_pairings_score ON book_pairings(is_manual DESC, affinity_score DESC);
 
                 CREATE TABLE IF NOT EXISTS seen_album_media (
                     media_id TEXT PRIMARY KEY,
@@ -335,6 +381,7 @@ def init_db() -> None:
                     status TEXT NOT NULL DEFAULT 'pending',
                     error_msg TEXT NOT NULL DEFAULT ''
                 );
+                CREATE INDEX IF NOT EXISTS idx_seen_album_status ON seen_album_media(status, first_seen_at);
 
                 CREATE TABLE IF NOT EXISTS activity_logs (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -342,6 +389,15 @@ def init_db() -> None:
                     level TEXT NOT NULL,
                     msg TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS snap_upload_receipts (
+                    client_job_id TEXT PRIMARY KEY,
+                    snap_session_id TEXT NOT NULL DEFAULT '',
+                    endpoint TEXT NOT NULL DEFAULT '/api/books/upload',
+                    response_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_snap_receipts_created ON snap_upload_receipts(created_at DESC);
 
                 CREATE TABLE IF NOT EXISTS reviewer_feedback (
                     id TEXT PRIMARY KEY,
@@ -690,7 +746,7 @@ def http_json(
 ) -> tuple[int, dict[str, str], Any]:
     data = None
     req_headers = dict(headers or {})
-    req_headers.setdefault("User-Agent", "PhotoBookCatalog/1.4 (+https://github.com/aol-/photo-book-catalog)")
+    req_headers.setdefault("User-Agent", f"PhotoBookCatalog/{VERSION} (+https://github.com/aol-/photo-book-catalog)")
     if isinstance(body, dict):
         data = json.dumps(body).encode("utf-8")
         req_headers.setdefault("Content-Type", "application/json")
@@ -2326,6 +2382,298 @@ def build_stats(books: list[dict[str, Any]], pairings: list[dict[str, Any]]) -> 
 
 
 # ---------------------------------------------------------------------------
+# Duplicate ISBN & Fuzzy Title Detection Engine
+# ---------------------------------------------------------------------------
+
+_LEADING_ARTICLE_RE = re.compile(r"^(?:the|a|an)\s+", re.IGNORECASE)
+_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+
+
+def _normalize_title_for_dup(title: str) -> str:
+    raw = unicodedata.normalize("NFKD", str(title or ""))
+    ascii_ish = "".join(ch for ch in raw if not unicodedata.combining(ch)).lower().strip()
+    cleaned = _NON_ALNUM_RE.sub(" ", ascii_ish).strip()
+    stripped = _LEADING_ARTICLE_RE.sub("", cleaned).strip()
+    return stripped if len(stripped) >= 4 else cleaned
+
+
+def _author_surnames(authors: list[str] | None) -> set[str]:
+    out: set[str] = set()
+    for a in authors or []:
+        parts = _NON_ALNUM_RE.sub(" ", str(a or "").lower()).split()
+        if parts and len(parts[-1]) >= 2:
+            out.add(parts[-1])
+    return out
+
+
+def _title_similarity(
+    title_a: str,
+    title_b: str,
+    authors_a: list[str] | None = None,
+    authors_b: list[str] | None = None,
+) -> tuple[float, str, str]:
+    """Return (score 0..1, match_type, reason) comparing two book titles (+ optional authors)."""
+    na = _normalize_title_for_dup(title_a)
+    nb = _normalize_title_for_dup(title_b)
+    if not na or not nb:
+        return 0.0, "", ""
+
+    surnames_a = _author_surnames(authors_a)
+    surnames_b = _author_surnames(authors_b)
+    shared_authors = sorted(surnames_a & surnames_b)
+
+    if na == nb:
+        if shared_authors:
+            return 1.0, "exact_title", f"Exact title match + shared author ({shared_authors[0].title()})"
+        return 0.99, "exact_title", "Exact normalized title match"
+
+    seq = difflib.SequenceMatcher(None, na, nb).ratio()
+    ta = _norm_tokens(title_a)
+    tb = _norm_tokens(title_b)
+    tok_jacc = (len(ta & tb) / len(ta | tb)) if (ta and tb) else 0.0
+    score = max(seq, 0.55 * seq + 0.45 * tok_jacc)
+
+    shorter, longer = (na, nb) if len(na) <= len(nb) else (nb, na)
+    if len(shorter) >= 10 and " " in shorter and longer.startswith(shorter + " "):
+        score = max(score, 0.86)
+
+    if min(len(na), len(nb)) < 6:
+        score *= 0.6
+
+    if shared_authors and score >= 0.62:
+        score = min(0.98, score + 0.10)
+        reason = f"{int(round(score * 100))}% title match + shared author ({shared_authors[0].title()})"
+    else:
+        reason = f"{int(round(score * 100))}% fuzzy title similarity"
+    return round(score, 3), "fuzzy_title", reason
+
+
+def _book_thumb_url(book: dict[str, Any]) -> str:
+    photos = book.get("photos") or []
+    if photos:
+        pid = book.get("primary_photo_id")
+        match = next((p for p in photos if p.get("id") == pid), photos[0])
+        return str(match.get("thumb_url") or "")
+    return str(book.get("publisher_cover_url") or "")
+
+
+def _safe_dup_threshold(val: Any, default: float) -> float:
+    try:
+        t = float(val)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(t):
+        return default
+    return max(0.55, min(0.99, t))
+
+
+def compute_catalog_duplicates(
+    books: list[dict[str, Any]],
+    threshold: float = 0.78,
+) -> dict[str, Any]:
+    """Detect exact ISBN duplicates and fuzzy title duplicates across an in-memory book list."""
+    threshold = _safe_dup_threshold(threshold, 0.78)
+    pairs: list[dict[str, Any]] = []
+    seen_pairs: set[tuple[str, str]] = set()
+    by_book_id: dict[str, list[dict[str, Any]]] = defaultdict(list)
+
+    def _record(a: dict[str, Any], b: dict[str, Any], match_type: str, score: float, reason: str) -> None:
+        key = tuple(sorted((a["id"], b["id"])))
+        if key in seen_pairs:
+            return
+        seen_pairs.add(key)
+        severity = "high" if (match_type in ("exact_isbn", "exact_title") or score >= 0.88) else "medium"
+        pair_obj = {
+            "book_a_id": a["id"],
+            "book_b_id": b["id"],
+            "book_a_title": a["title"],
+            "book_b_title": b["title"],
+            "match_type": match_type,
+            "severity": severity,
+            "similarity": round(score, 3),
+            "reason": reason,
+        }
+        pairs.append(pair_obj)
+        by_book_id[a["id"]].append(
+            {
+                "book_id": b["id"],
+                "title": b["title"],
+                "authors": b.get("authors") or [],
+                "isbn_13": b.get("isbn_13") or "",
+                "publication_year": b.get("publication_year"),
+                "thumb_url": _book_thumb_url(b),
+                "match_type": match_type,
+                "severity": severity,
+                "similarity": round(score, 3),
+                "reason": reason,
+            }
+        )
+        by_book_id[b["id"]].append(
+            {
+                "book_id": a["id"],
+                "title": a["title"],
+                "authors": a.get("authors") or [],
+                "isbn_13": a.get("isbn_13") or "",
+                "publication_year": a.get("publication_year"),
+                "thumb_url": _book_thumb_url(a),
+                "match_type": match_type,
+                "severity": severity,
+                "similarity": round(score, 3),
+                "reason": reason,
+            }
+        )
+
+    # Pass 1: Exact ISBN-13 / ISBN-10 index (O(N))
+    isbn_buckets: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for b in books:
+        i13, i10 = clean_and_convert_isbns(b.get("isbn_13", ""), b.get("isbn_10", ""))
+        canon = i13 or clean_isbn_raw(b.get("isbn_13", "")) or i10 or clean_isbn_raw(b.get("isbn_10", ""))
+        if canon:
+            isbn_buckets[canon].append(b)
+    for canon, grp in isbn_buckets.items():
+        if len(grp) < 2:
+            continue
+        for i in range(len(grp)):
+            for j in range(i + 1, len(grp)):
+                _record(grp[i], grp[j], "exact_isbn", 1.0, f"Exact ISBN match ({canon})")
+
+    # Pass 2: Exact & fuzzy title comparisons
+    n = len(books)
+    for i in range(n):
+        a = books[i]
+        for j in range(i + 1, n):
+            b = books[j]
+            if tuple(sorted((a["id"], b["id"]))) in seen_pairs:
+                continue
+            score, mtype, reason = _title_similarity(
+                a.get("title", ""),
+                b.get("title", ""),
+                a.get("authors"),
+                b.get("authors"),
+            )
+            if score >= threshold:
+                _record(a, b, mtype, score, reason)
+
+    pairs.sort(key=lambda p: (-p["similarity"], p["book_a_title"].lower()))
+    for bid in by_book_id:
+        by_book_id[bid].sort(key=lambda m: (-m["similarity"], m["title"].lower()))
+
+    return {
+        "pairs": pairs,
+        "by_book_id": dict(by_book_id),
+        "duplicate_pair_count": len(pairs),
+        "affected_book_count": len(by_book_id),
+    }
+
+
+def find_duplicate_books(
+    conn: sqlite3.Connection | None = None,
+    *,
+    isbn_13: str = "",
+    isbn_10: str = "",
+    title: str = "",
+    authors: list[str] | None = None,
+    exclude_book_id: str = "",
+    threshold: float = 0.72,
+    limit: int = 10,
+) -> list[dict[str, Any]]:
+    """Find potential duplicate books by indexed ISBN match or fuzzy title similarity."""
+    close_after = conn is None
+    if conn is None:
+        conn = get_db(read_only=True)
+    try:
+        threshold = _safe_dup_threshold(threshold, 0.72)
+        cand_i13, cand_i10 = clean_and_convert_isbns(isbn_13, isbn_10)
+        raw_i13 = cand_i13 or clean_isbn_raw(isbn_13)
+        raw_i10 = cand_i10 or clean_isbn_raw(isbn_10)
+        cand_title = (title or "").strip()
+
+        matches: dict[str, dict[str, Any]] = {}
+
+        def _thumb_for_book(bid: str, primary_pid: str, pub_cover: str) -> str:
+            pr = None
+            if primary_pid:
+                pr = conn.execute("SELECT id, sha256 FROM book_photos WHERE id = ?", (primary_pid,)).fetchone()
+            if not pr:
+                pr = conn.execute(
+                    "SELECT id, sha256 FROM book_photos WHERE book_id = ? ORDER BY sort_order ASC LIMIT 1",
+                    (bid,),
+                ).fetchone()
+            if pr:
+                vtag = str(pr["sha256"] or "")[:10]
+                return f"/api/photos/{pr['id']}?thumb=1&v={vtag}" if vtag else f"/api/photos/{pr['id']}?thumb=1"
+            return str(pub_cover or "")
+
+        # 1. Fast indexed exact ISBN lookup (handles ISBN-10 <-> ISBN-13 equivalence)
+        if raw_i13 or raw_i10:
+            clauses: list[str] = []
+            params: list[Any] = []
+            if raw_i13:
+                clauses.append("(isbn_13 != '' AND isbn_13 = ?)")
+                params.append(raw_i13)
+            if raw_i10:
+                clauses.append("(isbn_10 != '' AND isbn_10 = ?)")
+                params.append(raw_i10)
+            sql = f"SELECT * FROM books WHERE ({' OR '.join(clauses)})"
+            if exclude_book_id:
+                sql += " AND id != ?"
+                params.append(exclude_book_id)
+            for row in conn.execute(sql, params).fetchall():
+                bid = row["id"]
+                matched_code = raw_i13 if (raw_i13 and row["isbn_13"] == raw_i13) else (row["isbn_10"] or raw_i10)
+                matches[bid] = {
+                    "book_id": bid,
+                    "title": row["title"],
+                    "subtitle": row["subtitle"],
+                    "authors": _safe_json_list(row["authors_json"]),
+                    "isbn_13": row["isbn_13"],
+                    "isbn_10": row["isbn_10"],
+                    "publication_year": row["publication_year"],
+                    "custom_group": row["custom_group"],
+                    "thumb_url": _thumb_for_book(bid, row["primary_photo_id"], row["publisher_cover_url"]),
+                    "match_type": "exact_isbn",
+                    "severity": "high",
+                    "similarity": 1.0,
+                    "reason": f"Exact ISBN match ({matched_code})",
+                }
+
+        # 2. Fuzzy title (+ author) matching
+        if cand_title:
+            rows = conn.execute(
+                "SELECT id, title, subtitle, authors_json, isbn_13, isbn_10, publication_year, custom_group, primary_photo_id, publisher_cover_url FROM books"
+            ).fetchall()
+            for row in rows:
+                bid = row["id"]
+                if bid == exclude_book_id or bid in matches:
+                    continue
+                row_authors = _safe_json_list(row["authors_json"])
+                score, mtype, reason = _title_similarity(cand_title, row["title"], authors, row_authors)
+                if score >= threshold:
+                    severity = "high" if (mtype == "exact_title" or score >= 0.88) else "medium"
+                    matches[bid] = {
+                        "book_id": bid,
+                        "title": row["title"],
+                        "subtitle": row["subtitle"],
+                        "authors": row_authors,
+                        "isbn_13": row["isbn_13"],
+                        "isbn_10": row["isbn_10"],
+                        "publication_year": row["publication_year"],
+                        "custom_group": row["custom_group"],
+                        "thumb_url": _thumb_for_book(bid, row["primary_photo_id"], row["publisher_cover_url"]),
+                        "match_type": mtype,
+                        "severity": severity,
+                        "similarity": score,
+                        "reason": reason,
+                    }
+
+        ranked = sorted(matches.values(), key=lambda m: (-m["similarity"], m["title"].lower()))
+        return ranked[: max(1, min(limit, 25))]
+    finally:
+        if close_after:
+            conn.close()
+
+
+# ---------------------------------------------------------------------------
 # Catalog Queries & Serialization
 # ---------------------------------------------------------------------------
 
@@ -2381,7 +2729,7 @@ def _row_to_book_base(row: sqlite3.Row) -> dict[str, Any]:
 def get_full_catalog(conn: sqlite3.Connection | None = None) -> dict[str, Any]:
     close_after = conn is None
     if conn is None:
-        conn = get_db()
+        conn = get_db(read_only=True)
     try:
         book_rows = conn.execute("SELECT * FROM books ORDER BY created_at DESC").fetchall()
         photo_rows = conn.execute("SELECT * FROM book_photos ORDER BY sort_order ASC, created_at ASC").fetchall()
@@ -2486,6 +2834,11 @@ def get_full_catalog(conn: sqlite3.Connection | None = None) -> dict[str, Any]:
 
         groupings = build_groupings(books)
         stats = build_stats(books, pairings)
+        dup_info = compute_catalog_duplicates(books)
+        for b in books:
+            b["possible_duplicates"] = dup_info["by_book_id"].get(b["id"], [])
+        stats["duplicate_pair_count"] = dup_info["duplicate_pair_count"]
+        stats["possible_duplicate_books"] = dup_info["affected_book_count"]
         feedback_list: list[dict[str, Any]] = []
         try:
             fb_rows = conn.execute("SELECT * FROM reviewer_feedback ORDER BY created_at DESC").fetchall()
@@ -2607,7 +2960,8 @@ class SnapshotManager:
             src = get_db()
             dst = sqlite3.connect(str(snap_db), timeout=15.0)
             try:
-                src.backup(dst)
+                dst.execute("PRAGMA journal_mode=DELETE;")
+                src.backup(dst, pages=100, sleep=0.01)
                 dst.commit()
                 chk = dst.execute("PRAGMA integrity_check;").fetchone()
                 if not chk or str(chk[0]).lower() != "ok":
@@ -2704,7 +3058,8 @@ class SnapshotManager:
         actual_sha = cls._file_sha256(dbf)
         if manifest.get("sha256") and actual_sha != manifest["sha256"]:
             raise RuntimeError("Snapshot SHA-256 checksum mismatch! File may be corrupted.")
-        conn = sqlite3.connect(f"file:{dbf}?mode=ro", uri=True, timeout=10.0)
+        dbf_uri = f"file:{urllib.parse.quote(str(dbf))}?mode=ro"
+        conn = sqlite3.connect(dbf_uri, uri=True, timeout=10.0)
         try:
             chk = conn.execute("PRAGMA integrity_check;").fetchone()
             if not chk or str(chk[0]).lower() != "ok":
@@ -2717,7 +3072,8 @@ class SnapshotManager:
     def diff_snapshot(cls, snap_id: str) -> dict[str, Any]:
         sdir, manifest = cls.verify_snapshot(snap_id)
         dbf = sdir / "catalog.sqlite"
-        snap_conn = sqlite3.connect(f"file:{dbf}?mode=ro", uri=True, timeout=10.0)
+        dbf_uri = f"file:{urllib.parse.quote(str(dbf))}?mode=ro"
+        snap_conn = sqlite3.connect(dbf_uri, uri=True, timeout=10.0)
         snap_conn.row_factory = sqlite3.Row
         try:
             snap_cat = get_full_catalog(snap_conn)
@@ -2789,12 +3145,16 @@ class SnapshotManager:
             label=f"Auto-Safety before restoring {snap_id}",
         )
         dbf = sdir / "catalog.sqlite"
+        dbf_uri = f"file:{urllib.parse.quote(str(dbf))}?mode=ro"
         with DB_LOCK:
-            src = sqlite3.connect(f"file:{dbf}?mode=ro", uri=True, timeout=15.0)
+            src = sqlite3.connect(dbf_uri, uri=True, timeout=15.0)
             dst = get_db()
             try:
                 src.backup(dst)
                 dst.commit()
+                dst.execute("PRAGMA journal_mode=WAL;")
+                dst.execute("PRAGMA wal_autocheckpoint=1000;")
+                dst.execute("PRAGMA wal_checkpoint(TRUNCATE);")
                 chk = dst.execute("PRAGMA integrity_check;").fetchone()
                 if not chk or str(chk[0]).lower() != "ok":
                     raise RuntimeError(f"Post-restore integrity check failed: {chk}")
@@ -3026,6 +3386,16 @@ def create_book_from_stored_photos(
                     ),
                 )
             recompute_automatic_pairings(conn)
+            dup_warnings = find_duplicate_books(
+                conn,
+                isbn_13=record["isbn_13"],
+                isbn_10=record["isbn_10"],
+                title=record["title"],
+                authors=record["authors"],
+                exclude_book_id=book_id,
+                threshold=0.78,
+                limit=5,
+            )
             conn.commit()
         finally:
             conn.close()
@@ -3047,6 +3417,7 @@ def create_book_from_stored_photos(
         "isbn_13": record["isbn_13"],
         "primary_photo_id": primary_photo_id,
         "thumb_url": primary_thumb,
+        "duplicate_warnings": dup_warnings,
         "created_at": ts,
     }
 
@@ -3189,6 +3560,16 @@ def create_book_by_isbn_or_query(isbn_or_query: str, custom_group: str = "") -> 
                     ),
                 )
             recompute_automatic_pairings(conn)
+            dup_warnings = find_duplicate_books(
+                conn,
+                isbn_13=record["isbn_13"],
+                isbn_10=record["isbn_10"],
+                title=record["title"],
+                authors=record["authors"],
+                exclude_book_id=book_id,
+                threshold=0.78,
+                limit=5,
+            )
             conn.commit()
         finally:
             conn.close()
@@ -3207,6 +3588,7 @@ def create_book_by_isbn_or_query(isbn_or_query: str, custom_group: str = "") -> 
         "isbn_13": record["isbn_13"],
         "primary_photo_id": primary_photo_id,
         "thumb_url": primary_thumb,
+        "duplicate_warnings": dup_warnings,
         "created_at": ts,
     }
 
@@ -5149,6 +5531,95 @@ def build_qr_svg(
 SNAP_LOCK = threading.Lock()
 SNAP_SESSIONS: dict[str, dict[str, Any]] = {}
 SNAP_SID_RE = re.compile(r"^sn_[0-9a-f]{6,20}$")
+CLIENT_JOB_ID_RE = re.compile(r"^cjob_[0-9a-zA-Z_-]{6,64}$")
+_INFLIGHT_JOB_LOCK = threading.Lock()
+_INFLIGHT_JOBS: dict[str, threading.Event] = {}
+
+
+def _acquire_inflight_client_job(client_job_id: str) -> tuple[bool, threading.Event | None]:
+    """
+    Coordinate concurrent requests carrying the same valid client_job_id.
+    Returns (is_owner, event). Non-owners should wait on event then replay the persisted receipt.
+    """
+    clean = (client_job_id or "").strip()
+    if not CLIENT_JOB_ID_RE.match(clean):
+        return True, None
+    with _INFLIGHT_JOB_LOCK:
+        existing = _INFLIGHT_JOBS.get(clean)
+        if existing is not None:
+            return False, existing
+        ev = threading.Event()
+        _INFLIGHT_JOBS[clean] = ev
+        return True, ev
+
+
+def _release_inflight_client_job(client_job_id: str, ev: threading.Event | None) -> None:
+    clean = (client_job_id or "").strip()
+    if not clean or ev is None:
+        return
+    with _INFLIGHT_JOB_LOCK:
+        if _INFLIGHT_JOBS.get(clean) is ev:
+            _INFLIGHT_JOBS.pop(clean, None)
+    ev.set()
+
+
+def get_snap_upload_receipt(client_job_id: str) -> dict[str, Any] | None:
+    clean = (client_job_id or "").strip()
+    if not CLIENT_JOB_ID_RE.match(clean):
+        return None
+    conn = get_db(read_only=True)
+    try:
+        row = conn.execute(
+            "SELECT response_json, created_at FROM snap_upload_receipts WHERE client_job_id = ?",
+            (clean,),
+        ).fetchone()
+        if not row:
+            return None
+        parsed = json.loads(row["response_json"])
+        if isinstance(parsed, dict):
+            parsed["idempotent_replay"] = True
+            parsed["client_job_id"] = clean
+            return parsed
+        return None
+    except Exception:
+        return None
+    finally:
+        conn.close()
+
+
+def save_snap_upload_receipt(
+    client_job_id: str,
+    response_payload: dict[str, Any],
+    *,
+    snap_session_id: str = "",
+    endpoint: str = "/api/books/upload",
+) -> None:
+    clean = (client_job_id or "").strip()
+    if not CLIENT_JOB_ID_RE.match(clean):
+        return
+    compact_payload = {k: v for k, v in response_payload.items() if k != "bootstrap"}
+    compact_payload["client_job_id"] = clean
+    encoded = json.dumps(compact_payload, ensure_ascii=False)
+    ts = now_iso()
+    try:
+        with db_write_transaction() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO snap_upload_receipts (client_job_id, snap_session_id, endpoint, response_json, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (clean, (snap_session_id or "").strip()[:32], endpoint, encoded, ts),
+            )
+            conn.execute(
+                """
+                DELETE FROM snap_upload_receipts
+                WHERE client_job_id NOT IN (
+                    SELECT client_job_id FROM snap_upload_receipts ORDER BY created_at DESC LIMIT 500
+                )
+                """
+            )
+    except Exception:
+        pass
 
 
 def verify_snap_pin(provided_pin: str) -> bool:
@@ -5401,6 +5872,7 @@ class HLibHandler(BaseHTTPRequestHandler):
         snaps = SnapshotManager.list_snapshots()
         return {
             "ok": True,
+            "version": VERSION,
             "collection_name": cfg.get("collection_name", COLLECTION_NAME),
             "books": catalog["books"],
             "pairings": catalog["pairings"],
@@ -5448,11 +5920,94 @@ class HLibHandler(BaseHTTPRequestHandler):
 
         try:
             if path == "/api/health":
-                self._send_json({"ok": True, "ts": now_iso(), "collection": COLLECTION_NAME})
+                wal_mode = "unknown"
+                try:
+                    conn = get_db(read_only=True)
+                    try:
+                        row = conn.execute("PRAGMA journal_mode;").fetchone()
+                        if row:
+                            wal_mode = str(row[0]).lower()
+                    finally:
+                        conn.close()
+                except Exception:
+                    wal_mode = "error"
+                self._send_json(
+                    {"ok": True, "version": VERSION, "ts": now_iso(), "collection": COLLECTION_NAME, "wal_mode": wal_mode}
+                )
                 return
 
             if path == "/api/bootstrap":
                 self._send_json(self._bootstrap_payload())
+                return
+
+            if path == "/api/books/duplicates":
+                raw_q = (qs.get("q", [""])[0] or "").strip()
+                raw_isbn = (qs.get("isbn", [""])[0] or "").strip()
+                raw_i13 = (qs.get("isbn_13", [""])[0] or "").strip()
+                raw_i10 = (qs.get("isbn_10", [""])[0] or "").strip()
+                raw_title = (qs.get("title", [""])[0] or "").strip()
+                raw_author = (qs.get("author", [""])[0] or "").strip()
+                exclude_id = (qs.get("exclude_id", [""])[0] or "").strip()
+                thresh_s = (qs.get("threshold", [""])[0] or "").strip()
+
+                if raw_q or raw_isbn or raw_i13 or raw_i10 or raw_title:
+                    threshold = _safe_dup_threshold(thresh_s, 0.72) if thresh_s else 0.72
+                    if raw_q:
+                        qi13, qi10 = clean_and_convert_isbns(raw_q, raw_q)
+                        if qi13 or qi10:
+                            raw_i13 = raw_i13 or qi13
+                            raw_i10 = raw_i10 or qi10
+                        elif not raw_title:
+                            raw_title = raw_q
+                    if raw_isbn:
+                        ri13, ri10 = clean_and_convert_isbns(raw_isbn, raw_isbn)
+                        raw_i13 = raw_i13 or ri13 or raw_isbn
+                        raw_i10 = raw_i10 or ri10
+                    authors_list = [a.strip() for a in raw_author.split(",") if a.strip()] if raw_author else None
+                    matches = find_duplicate_books(
+                        isbn_13=raw_i13,
+                        isbn_10=raw_i10,
+                        title=raw_title,
+                        authors=authors_list,
+                        exclude_book_id=exclude_id,
+                        threshold=threshold,
+                    )
+                    self._send_json(
+                        {
+                            "ok": True,
+                            "mode": "candidate",
+                            "has_duplicates": len(matches) > 0,
+                            "matches": matches,
+                        }
+                    )
+                    return
+
+                cat = get_full_catalog()
+                cat_threshold = _safe_dup_threshold(thresh_s, 0.78) if thresh_s else 0.78
+                dup_info = compute_catalog_duplicates(cat["books"], threshold=cat_threshold)
+                self._send_json(
+                    {
+                        "ok": True,
+                        "mode": "catalog",
+                        "duplicate_pair_count": dup_info["duplicate_pair_count"],
+                        "affected_book_count": dup_info["affected_book_count"],
+                        "pairs": dup_info["pairs"],
+                        "by_book_id": dup_info["by_book_id"],
+                    }
+                )
+                return
+
+            if path == "/api/snap/receipt":
+                provided_pin = (self.headers.get("X-Snap-Pin") or qs.get("pin", [""])[0] or "").strip()
+                if not verify_snap_pin(provided_pin):
+                    self._send_json({"ok": False, "error": "Invalid Quick-Snap PIN"}, 403)
+                    return
+                cjob_id = (qs.get("client_job_id", [""])[0] or "").strip()
+                if not CLIENT_JOB_ID_RE.match(cjob_id):
+                    self._send_json({"ok": False, "error": "Invalid client_job_id"}, 400)
+                    return
+                receipt = get_snap_upload_receipt(cjob_id)
+                self._send_json({"ok": True, "found": receipt is not None, "receipt": receipt})
                 return
 
             if path == "/api/config/album":
@@ -5706,6 +6261,45 @@ class HLibHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True, "session": sess})
                 return
 
+            if path == "/api/books/duplicates/check":
+                raw_q = str(body.get("query") or "").strip()
+                raw_isbn = str(body.get("isbn") or "").strip()
+                raw_i13 = str(body.get("isbn_13") or "").strip()
+                raw_i10 = str(body.get("isbn_10") or "").strip()
+                raw_title = str(body.get("title") or "").strip()
+                exclude_id = str(body.get("exclude_book_id") or "").strip()
+                raw_authors = body.get("authors")
+                if isinstance(raw_authors, str):
+                    authors_list = [a.strip() for a in raw_authors.split(",") if a.strip()]
+                elif isinstance(raw_authors, list):
+                    authors_list = [str(a).strip() for a in raw_authors if str(a).strip()]
+                else:
+                    authors_list = None
+                threshold = _safe_dup_threshold(body.get("threshold", 0.72), 0.72)
+                if raw_q:
+                    qi13, qi10 = clean_and_convert_isbns(raw_q, raw_q)
+                    if qi13 or qi10:
+                        raw_i13 = raw_i13 or qi13
+                        raw_i10 = raw_i10 or qi10
+                    elif not raw_title:
+                        raw_title = raw_q
+                if raw_isbn:
+                    ri13, ri10 = clean_and_convert_isbns(raw_isbn, raw_isbn)
+                    raw_i13 = raw_i13 or ri13 or raw_isbn
+                    raw_i10 = raw_i10 or ri10
+                if not (raw_i13 or raw_i10 or raw_title):
+                    raise ValueError("Provide an ISBN or title to check for duplicates")
+                matches = find_duplicate_books(
+                    isbn_13=raw_i13,
+                    isbn_10=raw_i10,
+                    title=raw_title,
+                    authors=authors_list,
+                    exclude_book_id=exclude_id,
+                    threshold=threshold,
+                )
+                self._send_json({"ok": True, "has_duplicates": len(matches) > 0, "matches": matches})
+                return
+
             if path == "/api/books/upload":
                 source_type = str(body.get("source_type") or "direct_upload").strip()
                 if source_type not in ("direct_upload", "mobile_snap"):
@@ -5713,37 +6307,81 @@ class HLibHandler(BaseHTTPRequestHandler):
                 if source_type == "mobile_snap" and not verify_snap_pin(str(body.get("pin") or "")):
                     self._send_json({"ok": False, "error": "Invalid Quick-Snap PIN"}, 403)
                     return
-                images = body.get("images") or []
-                if not isinstance(images, list) or not images:
-                    raise ValueError("Provide at least one image in 'images'")
-                group_mode = str(body.get("group_mode") or "auto").strip()
-                if group_mode not in ("auto", "single_book", "one_per_photo"):
-                    group_mode = "auto"
-                custom_group = str(body.get("custom_group") or "").strip()
-                auto_align = bool(body.get("auto_align", True))
-                snap_sid = str(body.get("snap_session_id") or "").strip()
-                stored: list[dict[str, Any]] = []
-                base_ms = int(time.time() * 1000)
-                for idx, item in enumerate(images[:20]):
-                    raw_b = decode_data_url(item.get("data_url", ""))
-                    ph = store_photo_bytes(raw_b, auto_align=auto_align)
-                    ph["captured_ts_ms"] = base_ms + idx * 1000
-                    stored.append(ph)
-                groups = partition_photos_into_books(stored, mode=group_mode)
-                created = [
-                    create_book_from_stored_photos(grp, source_type=source_type, custom_group=custom_group)
-                    for grp in groups
-                ]
-                if snap_sid:
-                    record_snap_session_books(snap_sid, created, origin=resolve_public_origin(self))
-                SnapshotManager.create_snapshot(
-                    trigger="auto_scan",
-                    label=f"{'Mobile Snap' if source_type == 'mobile_snap' else 'Photo Upload'}: +{len(created)} volume(s)",
-                )
-                resp_payload: dict[str, Any] = {"ok": True, "created": created}
-                if not body.get("compact"):
-                    resp_payload["bootstrap"] = self._bootstrap_payload()
-                self._send_json(resp_payload)
+                client_job_id = str(body.get("client_job_id") or "").strip()
+                inflight_ev: threading.Event | None = None
+                if client_job_id:
+                    existing_receipt = get_snap_upload_receipt(client_job_id)
+                    if existing_receipt is not None:
+                        if not body.get("compact"):
+                            existing_receipt["bootstrap"] = self._bootstrap_payload()
+                        self._send_json(existing_receipt)
+                        return
+                    is_owner, ev = _acquire_inflight_client_job(client_job_id)
+                    if not is_owner and ev is not None:
+                        ev.wait(timeout=60.0)
+                        existing_receipt = get_snap_upload_receipt(client_job_id)
+                        if existing_receipt is not None:
+                            if not body.get("compact"):
+                                existing_receipt["bootstrap"] = self._bootstrap_payload()
+                            self._send_json(existing_receipt)
+                            return
+                        # Prior owner failed without saving receipt; re-acquire ownership cleanly
+                        is_owner, ev = _acquire_inflight_client_job(client_job_id)
+                        if is_owner:
+                            inflight_ev = ev
+                    elif is_owner:
+                        inflight_ev = ev
+                try:
+                    if client_job_id:
+                        existing_receipt = get_snap_upload_receipt(client_job_id)
+                        if existing_receipt is not None:
+                            if not body.get("compact"):
+                                existing_receipt["bootstrap"] = self._bootstrap_payload()
+                            self._send_json(existing_receipt)
+                            return
+                    images = body.get("images") or []
+                    if not isinstance(images, list) or not images:
+                        raise ValueError("Provide at least one image in 'images'")
+                    group_mode = str(body.get("group_mode") or "auto").strip()
+                    if group_mode not in ("auto", "single_book", "one_per_photo"):
+                        group_mode = "auto"
+                    custom_group = str(body.get("custom_group") or "").strip()
+                    auto_align = bool(body.get("auto_align", True))
+                    snap_sid = str(body.get("snap_session_id") or "").strip()
+                    stored: list[dict[str, Any]] = []
+                    base_ms = int(time.time() * 1000)
+                    for idx, item in enumerate(images[:20]):
+                        if not isinstance(item, dict):
+                            raise ValueError(f"Invalid image entry at index {idx}")
+                        raw_b = decode_data_url(item.get("data_url", ""))
+                        ph = store_photo_bytes(raw_b, auto_align=auto_align)
+                        ph["captured_ts_ms"] = base_ms + idx * 1000
+                        stored.append(ph)
+                    groups = partition_photos_into_books(stored, mode=group_mode)
+                    created = [
+                        create_book_from_stored_photos(grp, source_type=source_type, custom_group=custom_group)
+                        for grp in groups
+                    ]
+                    if snap_sid:
+                        record_snap_session_books(snap_sid, created, origin=resolve_public_origin(self))
+                    SnapshotManager.create_snapshot(
+                        trigger="auto_scan",
+                        label=f"{'Mobile Snap' if source_type == 'mobile_snap' else 'Photo Upload'}: +{len(created)} volume(s)",
+                    )
+                    resp_payload: dict[str, Any] = {"ok": True, "created": created}
+                    if client_job_id:
+                        save_snap_upload_receipt(
+                            client_job_id,
+                            resp_payload,
+                            snap_session_id=snap_sid,
+                            endpoint="/api/books/upload",
+                        )
+                        resp_payload["client_job_id"] = client_job_id
+                    if not body.get("compact"):
+                        resp_payload["bootstrap"] = self._bootstrap_payload()
+                    self._send_json(resp_payload)
+                finally:
+                    _release_inflight_client_job(client_job_id, inflight_ev)
                 return
 
             if path == "/api/books/isbn":
@@ -5751,16 +6389,57 @@ class HLibHandler(BaseHTTPRequestHandler):
                 if source_type == "mobile_snap" and not verify_snap_pin(str(body.get("pin") or "")):
                     self._send_json({"ok": False, "error": "Invalid Quick-Snap PIN"}, 403)
                     return
-                q = str(body.get("query") or body.get("isbn") or "").strip()
-                custom_group = str(body.get("custom_group") or "").strip()
-                snap_sid = str(body.get("snap_session_id") or "").strip()
-                res = create_book_by_isbn_or_query(q, custom_group=custom_group)
-                if snap_sid:
-                    record_snap_session_books(snap_sid, [res], origin=resolve_public_origin(self))
-                resp_payload = {"ok": True, "created": res}
-                if not body.get("compact"):
-                    resp_payload["bootstrap"] = self._bootstrap_payload()
-                self._send_json(resp_payload)
+                client_job_id = str(body.get("client_job_id") or "").strip()
+                inflight_ev = None
+                if client_job_id:
+                    existing_receipt = get_snap_upload_receipt(client_job_id)
+                    if existing_receipt is not None:
+                        if not body.get("compact"):
+                            existing_receipt["bootstrap"] = self._bootstrap_payload()
+                        self._send_json(existing_receipt)
+                        return
+                    is_owner, ev = _acquire_inflight_client_job(client_job_id)
+                    if not is_owner and ev is not None:
+                        ev.wait(timeout=60.0)
+                        existing_receipt = get_snap_upload_receipt(client_job_id)
+                        if existing_receipt is not None:
+                            if not body.get("compact"):
+                                existing_receipt["bootstrap"] = self._bootstrap_payload()
+                            self._send_json(existing_receipt)
+                            return
+                        is_owner, ev = _acquire_inflight_client_job(client_job_id)
+                        if is_owner:
+                            inflight_ev = ev
+                    elif is_owner:
+                        inflight_ev = ev
+                try:
+                    if client_job_id:
+                        existing_receipt = get_snap_upload_receipt(client_job_id)
+                        if existing_receipt is not None:
+                            if not body.get("compact"):
+                                existing_receipt["bootstrap"] = self._bootstrap_payload()
+                            self._send_json(existing_receipt)
+                            return
+                    q = str(body.get("query") or body.get("isbn") or "").strip()
+                    custom_group = str(body.get("custom_group") or "").strip()
+                    snap_sid = str(body.get("snap_session_id") or "").strip()
+                    res = create_book_by_isbn_or_query(q, custom_group=custom_group)
+                    if snap_sid:
+                        record_snap_session_books(snap_sid, [res], origin=resolve_public_origin(self))
+                    resp_payload = {"ok": True, "created": res}
+                    if client_job_id:
+                        save_snap_upload_receipt(
+                            client_job_id,
+                            resp_payload,
+                            snap_session_id=snap_sid,
+                            endpoint="/api/books/isbn",
+                        )
+                        resp_payload["client_job_id"] = client_job_id
+                    if not body.get("compact"):
+                        resp_payload["bootstrap"] = self._bootstrap_payload()
+                    self._send_json(resp_payload)
+                finally:
+                    _release_inflight_client_job(client_job_id, inflight_ev)
                 return
 
             # Attach photo to existing book
@@ -6470,6 +7149,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--log-change-version", default="", help="Optional version tag for --log-change-title")
     p.add_argument("--log-change-feedback", default="", help="Optional feedback ID linked to this site change")
     p.add_argument("--realign-existing", action="store_true", help="Backup originals, trim background & square-align all existing photos, then exit")
+    p.add_argument("--version", action="version", version=f"photo-book-catalog {VERSION}")
     return p.parse_args(argv)
 
 

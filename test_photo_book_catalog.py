@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Unit & integration test suite for the Photo-Centric Book Inventory Server."""
 
+import base64
 import io
 import json
 import os
@@ -8,8 +9,11 @@ import shutil
 import sqlite3
 import subprocess
 import tempfile
+import threading
 import unittest
 from unittest import mock
+import urllib.error
+import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
@@ -662,13 +666,323 @@ class TestPhotoBookInventory(unittest.TestCase):
         base_dir = Path(__file__).resolve().parent
         snap_html = (base_dir / "snap.html").read_text(encoding="utf-8")
         self.assertIn('data-theme="parchment"', snap_html)
-        for token in ('id="stagedStrip"', 'id="rollBatchInput"', 'id="snapAutoAlign"', 'id="snapRapidMode"', 'id="btnQueueStagedBook"'):
+        for token in (
+            'id="stagedStrip"',
+            'id="rollBatchInput"',
+            'id="snapAutoAlign"',
+            'id="snapRapidMode"',
+            'id="btnQueueStagedBook"',
+            'id="recoveryBanner"',
+            'id="btnRetryAllFailed"',
+            'id="btnClearDoneJobs"',
+            'client_job_id',
+            'pbc_snap_queue_v1',
+            'checkServerReceipt',
+            'MAX_AUTO_RETRIES',
+        ):
             self.assertIn(token, snap_html)
         idx_html = (base_dir / "index.html").read_text(encoding="utf-8")
-        for token in ('id="btnPhoneSnap"', 'id="qrSnapModal"', 'id="qrSvgBox"'):
+        for token in (
+            'id="btnPhoneSnap"',
+            'id="qrSnapModal"',
+            'id="qrSvgBox"',
+            'id="filterDuplicates"',
+            'id="isbnDupWarning"',
+            'badge-float dup',
+            'mergeDuplicateBook',
+        ):
             self.assertIn(token, idx_html)
         panel_html = idx_html[idx_html.index('id="feedbackPanel"') : idx_html.index('id="feedbackCallout"')]
         self.assertNotIn("<select", panel_html)
+
+    def test_sqlite_wal_indexes_and_concurrent_reads_writes(self) -> None:
+        conn = server.get_db(read_only=True)
+        try:
+            mode = str(conn.execute("PRAGMA journal_mode;").fetchone()[0]).lower()
+            self.assertEqual(mode, "wal")
+            busy = int(conn.execute("PRAGMA busy_timeout;").fetchone()[0])
+            self.assertGreaterEqual(busy, 15000)
+            fk = int(conn.execute("PRAGMA foreign_keys;").fetchone()[0])
+            self.assertEqual(fk, 1)
+            indexes = {
+                str(r["name"])
+                for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()
+            }
+            for expected_idx in (
+                "idx_books_created",
+                "idx_books_isbn13",
+                "idx_books_isbn10",
+                "idx_books_title_nocase",
+                "idx_books_specialty_role",
+                "idx_book_photos_sha256",
+                "idx_book_annotations_pinned",
+                "idx_pairings_score",
+                "idx_seen_album_status",
+                "idx_snap_receipts_created",
+            ):
+                self.assertIn(expected_idx, indexes)
+        finally:
+            conn.close()
+
+        self._insert_sample_books()
+        errors: list[Exception] = []
+
+        def writer(worker_id: int) -> None:
+            try:
+                for i in range(8):
+                    with server.db_write_transaction() as wconn:
+                        wconn.execute(
+                            "INSERT INTO activity_logs (ts, level, msg) VALUES (?, 'info', ?)",
+                            (server.now_iso(), f"worker-{worker_id}-iter-{i}"),
+                        )
+            except Exception as exc:
+                errors.append(exc)
+
+        def reader() -> None:
+            try:
+                for _ in range(10):
+                    cat = server.get_full_catalog()
+                    self.assertGreaterEqual(len(cat["books"]), 3)
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [
+            threading.Thread(target=writer, args=(1,)),
+            threading.Thread(target=writer, args=(2,)),
+            threading.Thread(target=reader),
+            threading.Thread(target=reader),
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=15)
+        self.assertEqual(errors, [])
+
+    def test_duplicate_isbn_and_fuzzy_title_detection(self) -> None:
+        b1, b2, _b3 = self._insert_sample_books()
+
+        # 1. Exact ISBN-13 match
+        m_i13 = server.find_duplicate_books(isbn_13="978-0-88192-932-4")
+        self.assertEqual(len(m_i13), 1)
+        self.assertEqual(m_i13[0]["book_id"], b2)
+        self.assertEqual(m_i13[0]["match_type"], "exact_isbn")
+        self.assertEqual(m_i13[0]["severity"], "high")
+        self.assertEqual(m_i13[0]["similarity"], 1.0)
+
+        # 2. Cross-format ISBN-10 input matches stored ISBN-13 record
+        m_i10 = server.find_duplicate_books(isbn_10="0-88192-932-8")
+        self.assertEqual(len(m_i10), 1)
+        self.assertEqual(m_i10[0]["book_id"], b2)
+        self.assertEqual(m_i10[0]["match_type"], "exact_isbn")
+
+        # 3. Fuzzy title match with leading article + punctuation + author surname boost
+        m_fuzzy = server.find_duplicate_books(
+            title="The Manual of Woody Landscape Plant (6th Ed.)",
+            authors=["Michael Dirr"],
+        )
+        self.assertTrue(any(m["book_id"] == b1 for m in m_fuzzy))
+        hit = next(m for m in m_fuzzy if m["book_id"] == b1)
+        self.assertEqual(hit["match_type"], "fuzzy_title")
+        self.assertGreaterEqual(hit["similarity"], 0.80)
+
+        # 4. Exclude self returns empty
+        self.assertEqual(server.find_duplicate_books(isbn_13="9780881929324", exclude_book_id=b2), [])
+
+        # 5. Unrelated title returns no false positives
+        self.assertEqual(server.find_duplicate_books(title="Principles of Quantum Electrodynamics"), [])
+
+        # 6. Insert a near-duplicate record and verify full-catalog scan flags both books
+        ts = server.now_iso()
+        with server.db_write_transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO books (
+                    id, title, subtitle, authors_json, isbn_13, isbn_10, created_at, updated_at
+                ) VALUES ('bk_dup0000001', 'Japanese Maples: 4th Edition', '', '["J. D. Vertrees"]', '9780881929324', '', ?, ?)
+                """,
+                (ts, ts),
+            )
+        cat = server.get_full_catalog()
+        self.assertGreaterEqual(cat["stats"]["duplicate_pair_count"], 1)
+        self.assertGreaterEqual(cat["stats"]["possible_duplicate_books"], 2)
+        b2_obj = next(b for b in cat["books"] if b["id"] == b2)
+        self.assertTrue(any(d["book_id"] == "bk_dup0000001" for d in b2_obj["possible_duplicates"]))
+
+    def test_http_endpoints_duplicates_and_snap_idempotent_retry(self) -> None:
+        self._insert_sample_books()
+        srv = server.ThreadingHTTPServer(("127.0.0.1", 0), server.HLibHandler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+
+        def req_json(method: str, path: str, body: dict | None = None, extra_headers: dict | None = None) -> tuple[int, dict]:
+            data = json.dumps(body).encode("utf-8") if body is not None else None
+            headers = {"Content-Type": "application/json"} if data is not None else {}
+            if extra_headers:
+                headers.update(extra_headers)
+            r = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data, headers=headers, method=method)
+            try:
+                with urllib.request.urlopen(r, timeout=10) as resp:
+                    return resp.status, json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as err:
+                with err:
+                    return err.code, json.loads(err.read().decode("utf-8"))
+
+        try:
+            # 1. /api/health reports version & WAL mode
+            code, health = req_json("GET", "/api/health")
+            self.assertEqual(code, 200)
+            self.assertTrue(health["ok"])
+            self.assertEqual(health["version"], server.VERSION)
+            self.assertEqual(health["wal_mode"], "wal")
+
+            # 2. GET /api/books/duplicates candidate query & POST /api/books/duplicates/check
+            code, d_isbn = req_json("GET", "/api/books/duplicates?q=9780881929324")
+            self.assertEqual(code, 200)
+            self.assertTrue(d_isbn["has_duplicates"])
+            self.assertEqual(d_isbn["matches"][0]["match_type"], "exact_isbn")
+
+            code, d_post = req_json(
+                "POST",
+                "/api/books/duplicates/check",
+                {"title": "Teaming with Microbes", "authors": ["Jeff Lowenfels"]},
+            )
+            self.assertEqual(code, 200)
+            self.assertTrue(d_post["has_duplicates"])
+            self.assertEqual(d_post["matches"][0]["match_type"], "exact_title")
+
+            # Malformed / non-finite thresholds fall back cleanly instead of returning 400/500
+            for bad_thresh in ("abc", "nan", "inf", "-inf"):
+                tc, td = req_json("GET", f"/api/books/duplicates?threshold={bad_thresh}")
+                self.assertEqual(tc, 200)
+                self.assertTrue(td["ok"])
+                self.assertEqual(td["mode"], "catalog")
+                tc2, td2 = req_json("GET", f"/api/books/duplicates?title=Japanese+Maples&threshold={bad_thresh}")
+                self.assertEqual(tc2, 200)
+                self.assertTrue(td2["has_duplicates"])
+
+            # 3. /api/books/upload idempotent retry replay via client_job_id (no duplicate books!)
+            jpeg_b64 = base64.b64encode(make_minimal_baseline_jpeg()).decode("ascii")
+            data_url = f"data:image/jpeg;base64,{jpeg_b64}"
+            fake_ai = {
+                "title": "Japanese Maples",
+                "authors": ["J. D. Vertrees"],
+                "isbn_13": "9780881929324",
+                "primary_specialty": "Arboriculture & Woody Plants",
+                "book_role": "Practical Manual",
+                "default_description": "Test Japanese Maples copy.",
+            }
+            cjob = "cjob_retrytest_123456"
+            with mock.patch.dict(os.environ, {"SNAP_PIN": "4829", "GEMINI_API_KEY": ""}), \
+                 mock.patch.object(server, "analyze_book_photos_with_gemini", return_value=fake_ai), \
+                 mock.patch.object(server, "enrich_bibliographic_metadata", side_effect=lambda rec: rec):
+                # Wrong PIN rejected with 403
+                bad_code, bad_res = req_json(
+                    "POST",
+                    "/api/books/upload",
+                    {
+                        "images": [{"filename": "a.jpg", "data_url": data_url}],
+                        "source_type": "mobile_snap",
+                        "pin": "0000",
+                        "client_job_id": cjob,
+                        "compact": True,
+                    },
+                )
+                self.assertEqual(bad_code, 403)
+                self.assertFalse(bad_res["ok"])
+
+                # Valid upload creates 1 book & flags duplicate_warnings against existing ISBN
+                c1, r1 = req_json(
+                    "POST",
+                    "/api/books/upload",
+                    {
+                        "images": [{"filename": "a.jpg", "data_url": data_url}],
+                        "group_mode": "single_book",
+                        "auto_align": False,
+                        "source_type": "mobile_snap",
+                        "pin": "4829",
+                        "client_job_id": cjob,
+                        "compact": True,
+                    },
+                )
+                self.assertEqual(c1, 200)
+                self.assertEqual(len(r1["created"]), 1)
+                self.assertGreaterEqual(len(r1["created"][0]["duplicate_warnings"]), 1)
+                first_book_id = r1["created"][0]["book_id"]
+
+                # Simulated mobile network retry with same client_job_id replays receipt without creating a 2nd book!
+                c2, r2 = req_json(
+                    "POST",
+                    "/api/books/upload",
+                    {
+                        "images": [{"filename": "a.jpg", "data_url": data_url}],
+                        "group_mode": "single_book",
+                        "auto_align": False,
+                        "source_type": "mobile_snap",
+                        "pin": "4829",
+                        "client_job_id": cjob,
+                        "compact": True,
+                    },
+                )
+                self.assertEqual(c2, 200)
+                self.assertTrue(r2.get("idempotent_replay"))
+                self.assertEqual(r2["created"][0]["book_id"], first_book_id)
+
+                # Receipt recovery probe MUST enforce SNAP_PIN when configured!
+                rc_no_pin, rrec_no_pin = req_json("GET", f"/api/snap/receipt?client_job_id={cjob}")
+                self.assertEqual(rc_no_pin, 403)
+                self.assertFalse(rrec_no_pin["ok"])
+
+                rc, rrec = req_json("GET", f"/api/snap/receipt?client_job_id={cjob}", extra_headers={"X-Snap-Pin": "4829"})
+                self.assertEqual(rc, 200)
+                self.assertTrue(rrec["found"])
+                self.assertEqual(rrec["receipt"]["created"][0]["book_id"], first_book_id)
+
+                # Concurrent overlapping upload with the SAME client_job_id deduplicates via in-flight lock
+                overlap_job = "cjob_overlap_987654"
+                slow_started = threading.Event()
+                allow_finish = threading.Event()
+                call_count = {"n": 0}
+
+                def slow_ai(_jpegs):
+                    call_count["n"] += 1
+                    slow_started.set()
+                    allow_finish.wait(timeout=5.0)
+                    return dict(fake_ai, title="Slow Concurrent Book", isbn_13="")
+
+                res_pair: list[tuple[int, dict]] = []
+                with mock.patch.object(server, "analyze_book_photos_with_gemini", side_effect=slow_ai):
+                    payload_ov = {
+                        "images": [{"filename": "ov.jpg", "data_url": data_url}],
+                        "group_mode": "single_book",
+                        "auto_align": False,
+                        "source_type": "mobile_snap",
+                        "pin": "4829",
+                        "client_job_id": overlap_job,
+                        "compact": True,
+                    }
+                    t_a = threading.Thread(target=lambda: res_pair.append(req_json("POST", "/api/books/upload", payload_ov)))
+                    t_a.start()
+                    self.assertTrue(slow_started.wait(timeout=5.0))
+                    t_b = threading.Thread(target=lambda: res_pair.append(req_json("POST", "/api/books/upload", payload_ov)))
+                    t_b.start()
+                    allow_finish.set()
+                    t_a.join(timeout=10.0)
+                    t_b.join(timeout=10.0)
+                self.assertEqual(call_count["n"], 1)
+                self.assertEqual(len(res_pair), 2)
+                self.assertEqual(res_pair[0][1]["created"][0]["book_id"], res_pair[1][1]["created"][0]["book_id"])
+
+            # Confirm total books is 5 (3 initial + 1 first upload + 1 concurrent overlap upload)
+            self.assertEqual(len(server.get_full_catalog()["books"]), 5)
+
+            # 4. Malformed upload entry returns clean 400
+            mc, mres = req_json("POST", "/api/books/upload", {"images": ["not-an-object"]})
+            self.assertEqual(mc, 400)
+            self.assertFalse(mres["ok"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":
